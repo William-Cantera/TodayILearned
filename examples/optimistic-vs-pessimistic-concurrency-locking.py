@@ -1,104 +1,94 @@
 """
 Today I Learned Example: Optimistic vs Pessimistic Concurrency Locking
-Date: 2026-11-21
+Date: 2026-11-28
 """
 
 # Optimistic vs Pessimistic Concurrency Locking Demo
 # =======================================================
-# Concurrency control prevents data corruption when multiple threads/processes
-# access shared resources simultaneously.
+# PESSIMISTIC LOCKING: Assumes conflicts WILL happen.
+#   - Lock the resource BEFORE reading/writing.
+#   - Use when: high contention, short transactions, data integrity is critical.
+#   - Trade-off: Blocks other threads; safer but slower under heavy load.
 #
-# PESSIMISTIC LOCKING: Assumes conflicts WILL happen. Locks the resource before
-# reading/writing. Safe but can cause bottlenecks. Best for high-contention
-# environments (e.g., bank transactions, inventory systems).
-#
-# OPTIMISTIC LOCKING: Assumes conflicts are RARE. No lock on read; validates
-# version/timestamp before writing. Retries on conflict. Best for low-contention
-# environments (e.g., user profile updates, CMS edits).
+# OPTIMISTIC LOCKING: Assumes conflicts are RARE.
+#   - Read freely, but CHECK before writing (using a version/timestamp).
+#   - Use when: low contention, read-heavy workloads, distributed systems.
+#   - Trade-off: Faster normally, but must handle retry logic on conflict.
 
 import threading
 import time
 import random
 
-# ─── Shared "Database" Records ───────────────────────────────────────────────
+# ── Shared "database" record ──────────────────────────────────────────────────
+record = {"value": 0, "version": 0}          # version field enables optimistic locking
+pessimistic_lock = threading.Lock()           # the explicit mutex for pessimistic approach
 
-pessimistic_record = {"balance": 1000, "lock": threading.Lock()}
+conflict_count = 0                            # track how many optimistic conflicts occurred
+conflict_lock  = threading.Lock()            # protect the counter itself
 
-optimistic_record  = {"balance": 1000, "version": 0}
-optimistic_lock    = threading.Lock()   # Only used during the tiny commit window
+# ── PESSIMISTIC LOCKING ───────────────────────────────────────────────────────
+# Best practice: always use a context manager (with) so the lock is released
+# even if an exception occurs inside the critical section.
 
-# ─── PESSIMISTIC LOCKING ─────────────────────────────────────────────────────
+def pessimistic_update(thread_id: int, shared: dict) -> None:
+    """Acquire lock first, then read-modify-write. No conflicts possible."""
+    with pessimistic_lock:                    # blocks until lock is available
+        old = shared["value"]
+        time.sleep(random.uniform(0.001, 0.005))   # simulate DB round-trip
+        shared["value"] = old + 1
+        print(f"  [Pessimistic] Thread-{thread_id}: {old} → {shared['value']}")
 
-def pessimistic_withdraw(thread_id, amount):
-    """
-    Acquire the lock BEFORE reading. No other thread can touch the record
-    until we release it. Guarantees consistency; may cause waiting.
-    """
-    print(f"[Pessimistic] Thread-{thread_id} waiting for lock...")
-    with pessimistic_record["lock"]:          # Block here until lock is free
-        print(f"[Pessimistic] Thread-{thread_id} acquired lock.")
-        balance = pessimistic_record["balance"]
-        time.sleep(random.uniform(0.05, 0.15))  # Simulate DB read/processing delay
+# ── OPTIMISTIC LOCKING ────────────────────────────────────────────────────────
+# Best practice: wrap the CAS (Compare-And-Swap) step in a loop so the
+# operation retries automatically when a conflict is detected.
 
-        if balance >= amount:
-            pessimistic_record["balance"] = balance - amount
-            print(f"[Pessimistic] Thread-{thread_id} withdrew ${amount}. "
-                  f"Balance: ${pessimistic_record['balance']}")
-        else:
-            print(f"[Pessimistic] Thread-{thread_id} insufficient funds.")
-    # Lock released automatically here — other threads can now proceed
+def optimistic_update(thread_id: int, shared: dict) -> None:
+    """Read freely; only lock briefly during the final commit (CAS pattern)."""
+    global conflict_count
+    while True:
+        # 1. Snapshot the current state WITHOUT holding any lock
+        snapshot_value   = shared["value"]
+        snapshot_version = shared["version"]
 
-# ─── OPTIMISTIC LOCKING ──────────────────────────────────────────────────────
+        time.sleep(random.uniform(0.001, 0.005))   # simulate work / computation
 
-def optimistic_withdraw(thread_id, amount):
-    """
-    Read WITHOUT locking. Before writing, check if version matches what we
-    read. If another thread changed it first, RETRY. No blocking on reads.
-    """
-    max_retries = 5
-    for attempt in range(1, max_retries + 1):
-        # STEP 1: Read current state (no lock needed)
-        balance = optimistic_record["balance"]
-        version = optimistic_record["version"]
-        print(f"[Optimistic]  Thread-{thread_id} read balance=${balance} "
-              f"(version={version}, attempt={attempt})")
-
-        time.sleep(random.uniform(0.05, 0.15))  # Simulate processing delay
-
-        # STEP 2: Attempt to commit — lock only for the brief version check+write
-        with optimistic_lock:
-            if optimistic_record["version"] != version:
-                # Conflict detected! Another thread committed while we worked.
-                print(f"[Optimistic]  Thread-{thread_id} CONFLICT — retrying...")
-                continue                        # Retry the whole operation
-
-            # No conflict: safe to write
-            if balance >= amount:
-                optimistic_record["balance"] -= amount
-                optimistic_record["version"] += 1   # Increment version on every write
-                print(f"[Optimistic]  Thread-{thread_id} withdrew ${amount}. "
-                      f"Balance: ${optimistic_record['balance']} "
-                      f"(version={optimistic_record['version']})")
+        # 2. Commit phase: lock ONLY long enough to check version + write
+        with pessimistic_lock:                # reuse same lock just for the swap
+            if shared["version"] == snapshot_version:   # no one else changed it
+                shared["value"]   = snapshot_value + 1
+                shared["version"] += 1
+                print(f"  [Optimistic]  Thread-{thread_id}: "
+                      f"{snapshot_value} → {shared['value']} (v{shared['version']})")
+                break                         # success – exit retry loop
             else:
-                print(f"[Optimistic]  Thread-{thread_id} insufficient funds.")
-            return  # Success (or legitimate failure) — exit retry loop
+                # Conflict detected: another thread changed the record; retry
+                with conflict_lock:
+                    conflict_count += 1
+                print(f"  [Optimistic]  Thread-{thread_id}: CONFLICT – retrying…")
 
-    print(f"[Optimistic]  Thread-{thread_id} gave up after {max_retries} retries.")
+# ── Runner helper ─────────────────────────────────────────────────────────────
 
-# ─── Run Both Demos ──────────────────────────────────────────────────────────
+def run_demo(label: str, target_fn, shared: dict, n_threads: int = 5) -> None:
+    shared.update({"value": 0, "version": 0})     # reset before each demo
+    print(f"\n{'='*55}\n{label}\n{'='*55}")
+    threads = [threading.Thread(target=target_fn, args=(i, shared))
+               for i in range(n_threads)]
+    start = time.perf_counter()
+    for t in threads: t.start()
+    for t in threads: t.join()
+    elapsed = time.perf_counter() - start
+    print(f"  Final value : {shared['value']} (expected {n_threads})")
+    print(f"  Time elapsed: {elapsed:.4f}s")
 
-def run_demo(label, target_fn, withdraw_amount):
-    print(f"\n{'='*55}")
-    print(f"  {label}")
-    print(f"{'='*55}")
-    threads = [threading.Thread(target=target_fn, args=(i, withdraw_amount))
-               for i in range(1, 5)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+# ── Main ──────────────────────────────────────────────────────────────────────
 
-run_demo("PESSIMISTIC LOCKING  (4 threads, $200 each)",
-         pessimistic_withdraw, 200)
+if __name__ == "__main__":
+    N = 8   # number of concurrent threads
 
-run_demo("OPTIMISTIC
+    run_demo("PESSIMISTIC LOCKING", pessimistic_update, record, N)
+
+    print(f"\n  Optimistic conflicts before run: {conflict_count}")
+    run_demo("OPTIMISTIC LOCKING",  optimistic_update,  record, N)
+    print(f"  Total optimistic conflicts detected: {conflict_count}")
+
+    print("\n── Key Takeaways ─
