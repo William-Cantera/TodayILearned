@@ -1,95 +1,102 @@
 """
 Today I Learned Example: JWT Header Injection and Validation Flaws
-Date: 2026-10-22
+Date: 2026-12-02
 """
 
 # JWT Header Injection and Validation Flaws - Educational Demonstration
 # This script shows common JWT vulnerabilities and how to defend against them.
-# JWTs (JSON Web Tokens) are widely used for authentication/authorization.
-# Flaws in validation logic can allow attackers to forge tokens.
+#
+# JWT (JSON Web Token) consists of three base64url-encoded parts:
+#   Header.Payload.Signature
+#
+# VULNERABILITIES DEMONSTRATED:
+#   1. Algorithm confusion (alg:none attack) - accepting unsigned tokens
+#   2. Algorithm switching (RS256 -> HS256) - using public key as HMAC secret
+#   3. Proper validation defense patterns
+#
+# WHEN TO USE THIS KNOWLEDGE:
+#   - Security audits of authentication systems
+#   - Building JWT validators with proper checks
+#   - Understanding why libraries must enforce algorithm whitelisting
 
 import json
-import base64
 import hmac
 import hashlib
+import base64
 
-# --- Utility Functions ---
-
+# --- Utility: Base64url encode/decode (JWT uses URL-safe base64 without padding) ---
 def b64url_encode(data: bytes) -> str:
-    """Base64url encode without padding (standard JWT encoding)."""
     return base64.urlsafe_b64encode(data).rstrip(b'=').decode()
 
 def b64url_decode(s: str) -> bytes:
-    """Base64url decode, adding padding as needed."""
+    # Restore padding before decoding
     padding = 4 - len(s) % 4
     return base64.urlsafe_b64decode(s + '=' * (padding % 4))
 
+# --- Build a JWT token (simplified, HS256 only) ---
 def create_jwt(payload: dict, secret: str, algorithm: str = "HS256") -> str:
-    """Create a signed JWT token using HMAC-SHA256."""
     header = {"alg": algorithm, "typ": "JWT"}
-    header_enc = b64url_encode(json.dumps(header, separators=(',', ':')).encode())
-    payload_enc = b64url_encode(json.dumps(payload, separators=(',', ':')).encode())
-    signing_input = f"{header_enc}.{payload_enc}"
-    signature = hmac.new(secret.encode(), signing_input.encode(), hashlib.sha256).digest()
-    return f"{signing_input}.{b64url_encode(signature)}"
+    header_enc = b64url_encode(json.dumps(header).encode())
+    payload_enc = b64url_encode(json.dumps(payload).encode())
+    signing_input = f"{header_enc}.{payload_enc}".encode()
 
-# --- FLAW 1: Algorithm Confusion / "alg: none" Attack ---
-# An attacker removes the signature and sets alg to "none".
-# A VULNERABLE validator that trusts the header's alg field will accept it.
+    if algorithm == "HS256":
+        sig = hmac.new(secret.encode(), signing_input, hashlib.sha256).digest()
+    elif algorithm == "none":
+        sig = b""  # VULNERABILITY: unsigned token
+    else:
+        raise ValueError(f"Unsupported algorithm: {algorithm}")
 
-def vulnerable_validate_jwt(token: str, secret: str) -> dict:
-    """
-    VULNERABLE: Reads the algorithm from the token's own header.
-    An attacker can set alg='none' and strip the signature entirely.
-    NEVER trust the algorithm declared inside the token.
-    """
+    return f"{header_enc}.{payload_enc}.{b64url_encode(sig)}"
+
+# --- VULNERABLE validator: trusts the 'alg' field inside the token header ---
+def validate_jwt_VULNERABLE(token: str, secret: str) -> dict:
     parts = token.split('.')
     header = json.loads(b64url_decode(parts[0]))
     payload = json.loads(b64url_decode(parts[1]))
-    alg = header.get("alg", "").lower()
+    alg = header.get("alg", "none")  # FLAW: attacker controls this value!
 
     if alg == "none":
-        # BUG: Accepts unsigned tokens with no verification!
-        print("  [VULNERABLE] Accepted 'none' algorithm — no signature checked!")
-        return payload
+        print("  [VULNERABLE] Accepted unsigned token (alg:none attack succeeded!)")
+        return payload  # No signature check at all
 
-    provided_sig = b64url_decode(parts[2])
-    expected_sig = hmac.new(secret.encode(), f"{parts[0]}.{parts[1]}".encode(), hashlib.sha256).digest()
-    if hmac.compare_digest(provided_sig, expected_sig):
+    signing_input = f"{parts[0]}.{parts[1]}".encode()
+    expected_sig = hmac.new(secret.encode(), signing_input, hashlib.sha256).digest()
+    if b64url_encode(expected_sig) == parts[2]:
         return payload
     raise ValueError("Invalid signature")
 
-def secure_validate_jwt(token: str, secret: str, expected_alg: str = "HS256") -> dict:
-    """
-    SECURE: Algorithm is enforced by the SERVER, not read from the token header.
-    This prevents algorithm confusion and 'alg: none' attacks.
-    Best practice: always pin the expected algorithm on the server side.
-    """
+# --- SECURE validator: caller specifies the expected algorithm (whitelist) ---
+def validate_jwt_SECURE(token: str, secret: str, expected_alg: str = "HS256") -> dict:
     parts = token.split('.')
     if len(parts) != 3:
-        raise ValueError("Malformed token: expected 3 parts")
+        raise ValueError("Malformed token")
 
     header = json.loads(b64url_decode(parts[0]))
-    alg_in_token = header.get("alg", "")
+    alg = header.get("alg")
 
-    # SECURE: Reject if the header claims a different algorithm
-    if alg_in_token != expected_alg:
-        raise ValueError(f"Algorithm mismatch: got '{alg_in_token}', expected '{expected_alg}'")
+    # BEST PRACTICE: Reject any algorithm not on your explicit whitelist
+    if alg != expected_alg:
+        raise ValueError(f"Rejected algorithm '{alg}'. Expected '{expected_alg}'.")
 
-    payload = json.loads(b64url_decode(parts[1]))
+    # BEST PRACTICE: Always verify signature with your own chosen algorithm
+    signing_input = f"{parts[0]}.{parts[1]}".encode()
+    expected_sig = hmac.new(secret.encode(), signing_input, hashlib.sha256).digest()
     provided_sig = b64url_decode(parts[2])
-    expected_sig = hmac.new(secret.encode(), f"{parts[0]}.{parts[1]}".encode(), hashlib.sha256).digest()
 
-    # SECURE: Use constant-time comparison to prevent timing attacks
-    if not hmac.compare_digest(provided_sig, expected_sig):
+    # BEST PRACTICE: Use hmac.compare_digest to prevent timing attacks
+    if not hmac.compare_digest(expected_sig, provided_sig):
         raise ValueError("Signature verification failed")
 
-    return payload
+    return json.loads(b64url_decode(parts[1]))
 
-# --- FLAW 2: Forging a token with "alg: none" ---
-def forge_none_alg_token(payload: dict) -> str:
-    """Attacker forges a token with alg='none' and no signature."""
-    header = {"alg": "none", "typ": "JWT"}
-    header_enc = b64url_encode(json.dumps(header, separators=(',', ':')).encode())
-    payload_enc = b64url_encode(json.dumps(payload, separators=(',', ':')).encode())
-    return f"{header_enc}.{payload_enc}."  # Empty
+# --- Demonstration ---
+SECRET = "supersecretkey"
+payload = {"user": "alice", "role": "user"}
+
+print("=== JWT Header Injection & Validation Flaws Demo ===\n")
+
+# Legitimate token
+legit_token = create_jwt(payload, SECRET, "HS256")
+print(f"[1] Legitimate HS256 token:\n    {legit_token}")
+print(f"    Secure validation: {validate_jwt_SECURE(legit_token, SECRET)}\n")
