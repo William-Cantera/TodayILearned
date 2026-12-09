@@ -1,105 +1,109 @@
 """
 Today I Learned Example: Reverse Proxy Header Hardening (X-Forwarded-For)
-Date: 2026-12-07
+Date: 2026-12-08
 """
 
 # Reverse Proxy Header Hardening (X-Forwarded-For)
 #
-# PATTERN: Safely extract the real client IP from X-Forwarded-For headers
-# when running behind a trusted reverse proxy (nginx, AWS ALB, Cloudflare, etc.)
+# WHAT THIS PATTERN DOES:
+# When your application sits behind a reverse proxy (nginx, AWS ALB, Cloudflare, etc.),
+# the real client IP is passed via the X-Forwarded-For (XFF) header. However, clients
+# can FORGE this header, injecting fake IPs to bypass rate limiting, geo-blocking, or
+# audit logging. This script demonstrates safe XFF parsing.
 #
-# WHY THIS MATTERS:
-# X-Forwarded-For (XFF) can be spoofed by clients. If your app blindly trusts
-# the first IP in the header, an attacker can fake their IP for rate-limiting
-# bypass, geo-restriction bypass, or audit log poisoning.
-#
-# THE SAFE APPROACH:
-# Count backwards from the rightmost IP by the number of trusted proxies.
-# The rightmost IPs are added by infrastructure you control and cannot be spoofed.
+# WHEN TO USE IT:
+# - Rate limiting by IP address
+# - Audit logging / security event tracking
+# - Geo-blocking or geo-routing
+# - Fraud detection systems
 #
 # BEST PRACTICES:
-# 1. Know exactly how many proxy hops sit between the internet and your app.
-# 2. Validate every IP in the chain — reject malformed headers entirely.
-# 3. Never trust leftmost IPs without validation; they are client-supplied.
-# 4. Prefer a dedicated header (like CF-Connecting-IP) when your proxy supports it.
+# - Only trust IPs added by YOUR infrastructure (rightmost entries)
+# - Configure exactly how many trusted proxy hops you have
+# - Never blindly trust the leftmost IP in X-Forwarded-For
+# - Validate every extracted IP against a proper format
 
+import socket
 import ipaddress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-
-# Number of trusted reverse proxies in front of this application.
-# Example: 1 for a single nginx instance, 2 for nginx + load balancer.
+# --- Configuration ---
+# Set this to the number of reverse proxies YOUR infrastructure uses.
+# Example: 1 for a single nginx in front of your app.
 TRUSTED_PROXY_COUNT = 1
 
-
-def is_valid_ip(ip_str: str) -> bool:
-    """Return True if the string is a valid IPv4 or IPv6 address."""
+def is_valid_ip(ip_str):
+    """Validate that a string is a properly formatted IP address."""
     try:
         ipaddress.ip_address(ip_str.strip())
         return True
     except ValueError:
         return False
 
-
-def get_real_client_ip(xff_header: str, remote_addr: str, trusted_proxies: int = 1) -> str:
+def get_real_client_ip(xff_header, remote_addr, trusted_proxy_count=TRUSTED_PROXY_COUNT):
     """
-    Safely extract the real client IP from the X-Forwarded-For header.
+    Safely extract the real client IP from X-Forwarded-For.
 
-    XFF format: "client, proxy1, proxy2"
-    The rightmost `trusted_proxies` entries are added by infrastructure.
-    The entry just to the left of those is the real client IP.
+    XFF format: X-Forwarded-For: client, proxy1, proxy2
+    Each proxy APPENDS its view of the connecting IP.
+    The rightmost IP is added by the last (most trusted) proxy.
 
-    Falls back to remote_addr if the header is absent or malformed.
+    Strategy: Strip 'trusted_proxy_count' IPs from the RIGHT (added by our proxies),
+    then take the next rightmost IP as the real client. This prevents a client from
+    spoofing their IP by pre-loading the header with fake values.
     """
     if not xff_header:
-        # No XFF header — direct connection, trust remote_addr directly.
-        return remote_addr
+        # No XFF header: the direct connection IS the client
+        return remote_addr.strip()
 
-    # Split and strip all candidate IPs from the header.
-    ips = [ip.strip() for ip in xff_header.split(",")]
+    # Split and clean all IPs in the chain
+    ip_chain = [ip.strip() for ip in xff_header.split(",")]
 
-    # Reject the entire header if any entry is not a valid IP address.
-    # Attackers may inject payloads like "127.0.0.1, evil_payload, 10.0.0.1".
-    if not all(is_valid_ip(ip) for ip in ips):
-        print(f"[WARNING] Malformed X-Forwarded-For header rejected: '{xff_header}'")
-        return remote_addr  # Fall back to the direct connection IP.
+    # Validate every entry — reject the entire header if anything looks malformed
+    for ip in ip_chain:
+        if not is_valid_ip(ip):
+            print(f"[WARNING] Malformed IP in XFF header: '{ip}' — falling back to remote_addr")
+            return remote_addr.strip()
 
-    # The real client IP sits at index: len(ips) - trusted_proxies - 1
-    # Example with TRUSTED_PROXY_COUNT=1 and XFF="1.2.3.4, 10.0.0.1":
-    #   ips = ["1.2.3.4", "10.0.0.1"]  → index = 2 - 1 - 1 = 0 → "1.2.3.4" ✓
-    real_ip_index = len(ips) - trusted_proxies - 1
+    # Remove the rightmost N entries (added by our trusted proxies)
+    # The entry just before those is the real client IP
+    trusted_index = len(ip_chain) - trusted_proxy_count
+    if trusted_index <= 0:
+        # Not enough entries: the chain is shorter than expected proxy hops
+        print("[WARNING] XFF chain shorter than trusted proxy count — using remote_addr")
+        return remote_addr.strip()
 
-    if real_ip_index < 0:
-        # Fewer IPs in the chain than expected — possible misconfiguration.
-        print(f"[WARNING] XFF chain shorter than trusted proxy count. Using remote_addr.")
-        return remote_addr
+    real_ip = ip_chain[trusted_index - 1]
+    return real_ip
 
-    return ips[real_ip_index]
-
-
-class DemoHandler(BaseHTTPRequestHandler):
-    """Minimal HTTP handler that demonstrates XFF hardening."""
+class HardenedHandler(BaseHTTPRequestHandler):
+    """Simple HTTP handler demonstrating hardened XFF extraction."""
 
     def do_GET(self):
         xff = self.headers.get("X-Forwarded-For", "")
-        remote = self.client_address[0]
+        remote_addr = self.client_address[0]
 
-        real_ip = get_real_client_ip(xff, remote, TRUSTED_PROXY_COUNT)
+        real_ip = get_real_client_ip(xff, remote_addr)
 
-        response = (
-            f"Remote address  : {remote}\n"
-            f"X-Forwarded-For : {xff or '(not set)'}\n"
-            f"Real client IP  : {real_ip}\n"
-        )
+        print(f"  Remote TCP addr : {remote_addr}")
+        print(f"  X-Forwarded-For : '{xff}'")
+        print(f"  Resolved real IP: {real_ip}")
+        print("-" * 40)
+
+        response = f"Real client IP: {real_ip}\n".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(response.encode())
+        self.wfile.write(response)
 
-    def log_message(self, fmt, *args):
-        print(f"[REQUEST] {self.address_string()} → {fmt % args}")
-
+    def log_message(self, format, *args):
+        pass  # Suppress default access log for cleaner demo output
 
 if __name__ == "__main__":
-    # --- Quick unit tests before starting the server ---
-    assert get_real_client_ip
+    # --- Demonstrate the logic directly before starting the server ---
+    print("=== X-Forwarded-For Hardening Demo ===\n")
+
+    test_cases = [
+        # (xff_header,                          remote_addr,    description)
+        ("203.0.113.5, 10.0.0.1",              "10.0.0.1",    "Normal: 1 trusted proxy"),
+        ("1.2.3.4, 203.0.113.5, 10.0.0.1",    "10.0.0.1",    "Spoofed prefix
