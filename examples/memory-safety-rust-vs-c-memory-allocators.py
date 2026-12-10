@@ -1,106 +1,101 @@
 """
 Today I Learned Example: Memory Safety: Rust vs C Memory Allocators
-Date: 2026-11-21
+Date: 2026-12-09
 """
 
 # Memory Safety: Rust vs C Memory Allocators
 # This script demonstrates memory safety concepts by simulating how
-# Rust's ownership model prevents common C memory errors like:
-# - Use-after-free
-# - Double-free
-# - Memory leaks
-# - Buffer overflows
-# We use Python to MODEL these concepts (Python itself is memory-safe)
+# Rust's ownership model prevents memory errors that are common in C.
+# We use Python to MODEL these behaviors (Python itself is memory-safe),
+# showing what happens conceptually in each language.
 
 import ctypes
 import sys
 from collections import defaultdict
 
-# --- Simulating C-style manual memory management (UNSAFE patterns) ---
+# =============================================================================
+# SIMULATING C-STYLE MEMORY MANAGEMENT (Manual, Unsafe)
+# In C, the programmer manually calls malloc/free. Errors are common:
+# - Use-after-free: accessing memory after it's been freed
+# - Double-free: freeing the same memory twice
+# - Memory leaks: forgetting to free allocated memory
+# =============================================================================
 
 class CStyleAllocator:
-    """
-    Simulates C malloc/free behavior.
-    Tracks allocations to expose common bugs.
-    Best practice in C: always free what you malloc, never free twice.
-    """
+    """Simulates C's manual memory allocator with common pitfalls."""
+    
     def __init__(self):
         self.heap = {}          # address -> (data, is_freed)
-        self.next_addr = 1000   # simulated memory address
-        self.leak_log = []
-
-    def malloc(self, size):
-        """Allocate a buffer of given size (like C malloc)."""
+        self.next_addr = 1000   # simulated memory addresses
+        self.leak_tracker = defaultdict(int)
+    
+    def malloc(self, size, label="unknown"):
+        """Allocate memory — programmer must remember to free it."""
         addr = self.next_addr
-        self.heap[addr] = [0] * size   # uninitialized (zeros here for clarity)
-        self.next_addr += size + 8     # simulate alignment padding
-        print(f"  [C malloc]  Allocated {size} bytes at addr={addr}")
+        self.next_addr += size
+        self.heap[addr] = {"data": bytearray(size), "freed": False, "label": label}
+        self.leak_tracker[addr] += 1
+        print(f"  [C malloc]  Allocated {size} bytes at addr={addr} ({label})")
         return addr
-
+    
     def free(self, addr):
-        """Free memory at address (like C free)."""
+        """Free memory — no protection against double-free or use-after-free."""
         if addr not in self.heap:
-            # DOUBLE-FREE BUG: freeing memory not allocated or already freed
-            raise RuntimeError(f"  [C BUG] Double-free or invalid free at addr={addr}!")
-        del self.heap[addr]
-        print(f"  [C free]    Freed memory at addr={addr}")
-        # Dangling pointer: caller still holds 'addr' value but memory is gone!
-
-    def write(self, addr, index, value):
-        """Write to allocated buffer (no bounds checking in C!)."""
+            raise RuntimeError(f"  [C free] CORRUPTION: addr={addr} was never allocated!")
+        if self.heap[addr]["freed"]:
+            # DOUBLE-FREE BUG: Undefined behavior in real C, often exploitable
+            raise RuntimeError(f"  [C free] DOUBLE-FREE BUG at addr={addr}! Undefined behavior!")
+        self.heap[addr]["freed"] = True
+        del self.leak_tracker[addr]
+        print(f"  [C free]   Freed memory at addr={addr}")
+    
+    def read(self, addr):
+        """Read from memory — no check if it was freed (use-after-free)."""
         if addr not in self.heap:
-            raise RuntimeError(f"  [C BUG] Use-after-free: writing to freed addr={addr}!")
-        buf = self.heap[addr]
-        if index >= len(buf):
-            # BUFFER OVERFLOW: C does NOT check this — undefined behavior!
-            raise RuntimeError(f"  [C BUG] Buffer overflow: index {index} >= size {len(buf)}!")
-        buf[index] = value
-
+            raise RuntimeError(f"  [C read] SEGFAULT: addr={addr} not allocated!")
+        if self.heap[addr]["freed"]:
+            # USE-AFTER-FREE: Reading freed memory — undefined behavior in C
+            raise RuntimeError(f"  [C read] USE-AFTER-FREE at addr={addr}! Security vulnerability!")
+        return self.heap[addr]["data"]
+    
     def check_leaks(self):
-        if self.heap:
-            print(f"  [C BUG] Memory LEAK detected! {len(self.heap)} allocation(s) never freed.")
-        else:
-            print("  [C] No leaks detected.")
+        leaked = len(self.leak_tracker)
+        if leaked:
+            print(f"  [C leak]   MEMORY LEAK: {leaked} allocation(s) never freed! {list(self.leak_tracker.keys())}")
+        return leaked
 
+# =============================================================================
+# SIMULATING RUST-STYLE OWNERSHIP (Safe, Compile-time Checked)
+# Rust enforces: one owner, borrow checker prevents dangling references.
+# Errors caught at COMPILE TIME, not runtime crashes.
+# =============================================================================
 
-# --- Simulating Rust-style ownership and borrow checker (SAFE patterns) ---
-
-class RustOwnershipModel:
-    """
-    Simulates Rust's ownership: one owner, move semantics, automatic drop.
-    When owner goes out of scope, memory is freed automatically (RAII).
-    Best practice: design APIs so ownership transfer is explicit.
-    """
+class RustStyleAllocator:
+    """Simulates Rust's ownership model — errors caught before they happen."""
+    
     def __init__(self):
-        self.owned = {}   # variable_name -> data
-
-    def allocate(self, name, data):
-        """Rust: let name = Box::new(data) — owner is 'name'."""
-        self.owned[name] = data
-        print(f"  [Rust alloc] '{name}' owns {data}")
-
-    def move_ownership(self, from_name, to_name):
-        """Rust: let to_name = from_name  — moves ownership, from_name is invalid."""
-        if from_name not in self.owned:
-            raise RuntimeError(f"  [Rust BUG] Use of moved value: '{from_name}' no longer owns data!")
-        self.owned[to_name] = self.owned.pop(from_name)
-        print(f"  [Rust move]  Ownership moved from '{from_name}' to '{to_name}'")
-
-    def drop(self, name):
-        """Rust: explicit drop(name) or end of scope — memory freed immediately."""
-        if name not in self.owned:
-            raise RuntimeError(f"  [Rust BUG] Cannot drop '{name}': already dropped or moved!")
-        del self.owned[name]
-        print(f"  [Rust drop]  '{name}' dropped, memory freed automatically (no leak possible)")
-
-    def use_value(self, name):
-        """Access value — Rust borrow checker ensures it's still valid."""
-        if name not in self.owned:
-            raise RuntimeError(f"  [Rust ERROR] Borrow of moved/dropped value: '{name}'!")
-        print(f"  [Rust read]  '{name}' safely read: {self.owned[name]}")
-
-
-# === DEMO ===
-print("=" * 55)
-print("  C-STYLE ALLOCATOR: demonstrating common memory bugs")
-print("
+        self.heap = {}
+        self.next_addr = 2000
+        self.owners = {}  # addr -> owner_name (only ONE owner allowed)
+    
+    def allocate(self, size, owner):
+        """Box<T> equivalent — one owner, automatically freed when owner drops."""
+        addr = self.next_addr
+        self.next_addr += size
+        self.heap[addr] = {"data": bytearray(size), "dropped": False}
+        self.owners[addr] = owner
+        print(f"  [Rust alloc] Allocated {size} bytes at addr={addr}, owner='{owner}'")
+        return addr
+    
+    def move_ownership(self, addr, new_owner):
+        """Rust MOVE semantics — old owner can no longer use the value."""
+        old_owner = self.owners[addr]
+        self.owners[addr] = new_owner
+        print(f"  [Rust move]  Ownership moved from '{old_owner}' -> '{new_owner}'")
+    
+    def drop(self, addr, caller):
+        """Dropping a value — Rust auto-calls this when owner goes out of scope."""
+        if self.heap[addr]["dropped"]:
+            # Rust PREVENTS this at compile time — shown here for contrast
+            raise RuntimeError(f"  [Rust drop] COMPILE ERROR: '{caller}' can't drop already-dropped value!")
+        if self.owners[addr] !=
