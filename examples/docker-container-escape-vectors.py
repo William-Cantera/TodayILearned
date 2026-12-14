@@ -1,107 +1,99 @@
 """
 Today I Learned Example: Docker Container Escape Vectors
-Date: 2026-12-05
+Date: 2026-12-13
 """
 
 #!/usr/bin/env python3
-# =============================================================================
-# Docker Container Escape Vectors - Educational Demonstration
-# =============================================================================
-# PURPOSE: This script demonstrates common Docker container escape vectors
-# from a DEFENSIVE security perspective. Understanding these attack paths
-# helps security engineers harden container deployments and detect misconfigurations.
-#
-# WHEN TO USE: Security audits, CTF challenges, penetration testing engagements
-# (with explicit written authorization), and container hardening reviews.
-#
-# LEGAL WARNING: Only run against systems you own or have written permission
-# to test. Unauthorized use is illegal under the CFAA and equivalent laws.
-# =============================================================================
+"""
+Educational demonstration: Docker Container Escape Vectors
+This script illustrates common container escape vectors for security education.
+Understanding these vectors helps defenders harden container deployments.
+USE ONLY IN AUTHORIZED ENVIRONMENTS - Never test against systems you don't own.
+"""
 
 import os
 import stat
-import platform
 import subprocess
-import json
+import sys
+
+# =============================================================================
+# PATTERN: Docker Container Escape Vectors
+# PURPOSE: Demonstrate how misconfigured containers can be exploited
+# USE CASE: Security audits, penetration testing (authorized), hardening guides
+# BEST PRACTICE: Run containers with least privilege, read-only filesystems,
+#                drop all capabilities, use seccomp/AppArmor profiles
+# =============================================================================
 
 def check_privileged_mode():
     """
-    Escape Vector 1: Privileged Container
-    A --privileged container has full host capabilities and can mount
-    the host filesystem, making escape trivial via /dev/sda or similar.
-    Defense: Never run containers with --privileged unless absolutely required.
+    Vector 1: Privileged Container Escape
+    A --privileged container has full host capabilities and can mount host devices.
+    Attackers can mount the host filesystem via /dev/sdX or cgroup release_agent.
+    Defense: Never run containers with --privileged unless absolutely necessary.
     """
-    print("\n[1] Checking for privileged mode...")
-    # /proc/self/status exposes CapEff (effective capabilities bitmask)
+    print("\n[Vector 1] Checking for privileged container mode...")
+    # Check if container has SYS_ADMIN capability (key indicator of --privileged)
     try:
-        with open("/proc/self/status") as f:
+        with open("/proc/self/status", "r") as f:
             for line in f:
-                if line.startswith("CapEff"):
-                    cap_hex = int(line.split()[1], 16)
-                    # Full capabilities = 0x3fffffffff (privileged container)
-                    is_privileged = cap_hex == 0x3fffffffff
-                    print(f"    CapEff: {hex(cap_hex)} | Privileged: {is_privileged}")
+                if line.startswith("CapEff:"):
+                    # CapEff: ffffffffffffffff means all capabilities (privileged)
+                    cap_hex = int(line.split(":")[1].strip(), 16)
+                    # SYS_ADMIN is bit 21; full caps = 0xffffffffffffffff
+                    is_privileged = cap_hex == 0xffffffffffffffff
+                    print(f"  Effective Capabilities (hex): {hex(cap_hex)}")
+                    print(f"  Privileged mode detected: {is_privileged}")
                     if is_privileged:
-                        print("    [!] RISK: Container is privileged - host escape possible via /dev mounts")
+                        print("  [!] RISK: Can mount host block devices and escape via cgroups")
     except FileNotFoundError:
-        print("    Not running on Linux or /proc unavailable")
+        print("  Not running on Linux or /proc unavailable")
 
 def check_docker_socket():
     """
-    Escape Vector 2: Exposed Docker Socket
-    If /var/run/docker.sock is mounted inside the container, an attacker
-    can spawn a new privileged container mounting the host root filesystem.
-    Defense: Never mount the Docker socket unless absolutely necessary.
+    Vector 2: Exposed Docker Socket
+    If /var/run/docker.sock is mounted inside a container, an attacker can
+    spawn new privileged containers that mount the host filesystem.
+    Defense: Never mount the Docker socket into containers.
     """
-    print("\n[2] Checking for Docker socket exposure...")
-    socket_path = "/var/run/docker.sock"
-    if os.path.exists(socket_path):
-        mode = os.stat(socket_path).st_mode
-        print(f"    [!] RISK: Docker socket found at {socket_path}")
-        print(f"    Socket permissions: {oct(mode)}")
-        print("    Escape: curl --unix-socket /var/run/docker.sock http://localhost/containers/json")
+    print("\n[Vector 2] Checking for exposed Docker socket...")
+    docker_sock = "/var/run/docker.sock"
+    if os.path.exists(docker_sock):
+        sock_stat = os.stat(docker_sock)
+        is_writable = bool(sock_stat.st_mode & stat.S_IWOTH) or os.access(docker_sock, os.W_OK)
+        print(f"  Docker socket found: {docker_sock}")
+        print(f"  Writable by current user: {is_writable}")
+        if is_writable:
+            print("  [!] RISK: Can create privileged containers mounting host / filesystem")
     else:
-        print("    Docker socket not found (good)")
+        print("  Docker socket not found (good)")
+
+def check_host_pid_namespace():
+    """
+    Vector 3: Shared Host PID Namespace (--pid=host)
+    Sharing the host PID namespace allows the container to see and potentially
+    interact with host processes, inject into them, or read their /proc entries.
+    Defense: Never use --pid=host in production containers.
+    """
+    print("\n[Vector 3] Checking for shared host PID namespace...")
+    # PID 1 in a container is typically the container init process
+    # If PID 1 is a host system process (e.g., systemd), namespace is shared
+    try:
+        result = subprocess.run(["cat", "/proc/1/comm"], capture_output=True, text=True)
+        pid1_name = result.stdout.strip()
+        print(f"  PID 1 process name: {pid1_name}")
+        host_inits = ["systemd", "init", "launchd"]
+        if pid1_name in host_inits:
+            print(f"  [!] RISK: Shared host PID namespace detected (PID 1 = {pid1_name})")
+        else:
+            print(f"  Container has isolated PID namespace (PID 1 = {pid1_name})")
+    except Exception as e:
+        print(f"  Could not determine PID namespace: {e}")
 
 def check_sensitive_mounts():
     """
-    Escape Vector 3: Sensitive Host Path Mounts
-    Mounting sensitive host directories (/, /etc, /proc/sysrq-trigger)
-    can allow reading secrets, modifying host configs, or triggering reboots.
-    Defense: Use read-only mounts, avoid mounting sensitive paths.
+    Vector 4: Sensitive Host Path Mounts
+    Mounting sensitive host paths (/etc, /root, /sys/fs/cgroup) gives
+    attackers read/write access to host configuration and secrets.
+    Defense: Audit all volume mounts; use read-only mounts where possible.
     """
-    print("\n[3] Checking for sensitive host mounts...")
-    sensitive = ["/etc/shadow", "/etc/crontab", "/root", "/proc/sysrq-trigger"]
-    try:
-        with open("/proc/mounts") as f:
-            mounts = f.read()
-        for path in sensitive:
-            if path in mounts:
-                print(f"    [!] RISK: Sensitive path in mounts: {path}")
-    except Exception as e:
-        print(f"    Could not read mounts: {e}")
-
-def check_namespace_isolation():
-    """
-    Escape Vector 4: Shared PID/Network Namespace
-    Running with --pid=host or --network=host reduces isolation.
-    An attacker can inspect host processes or bind to host network interfaces.
-    Defense: Always use isolated namespaces (default Docker behavior).
-    """
-    print("\n[4] Checking namespace isolation...")
-    # Compare container's namespace inodes with expected isolated values
-    namespaces = ["pid", "net", "mnt", "uts"]
-    for ns in namespaces:
-        ns_path = f"/proc/self/ns/{ns}"
-        try:
-            ns_info = os.readlink(ns_path)
-            print(f"    Namespace {ns}: {ns_info}")
-        except Exception:
-            print(f"    Could not read {ns} namespace")
-
-def check_writable_cgroups():
-    """
-    Escape Vector 5: Writable cgroup release_agent (CVE-2022-0492 style)
-    If cgroups v1 is writable and release_agent is accessible, an attacker
-    can execute arbitrary commands on the host when a cgroup becomes empty.
-    Defense: Use cgroups v2, apply seccomp/AppArm
+    print("\n[Vector 4] Checking for sensitive host path m
