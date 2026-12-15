@@ -1,108 +1,109 @@
 """
 Today I Learned Example: Distributed Tracing with Correlation IDs
-Date: 2026-12-06
+Date: 2026-12-14
 """
 
 # Distributed Tracing with Correlation IDs
+# ==============================================
+# This pattern assigns a unique ID to each request/operation that flows through
+# multiple services or components. Every log message includes this ID, making it
+# possible to trace the full journey of a request across distributed systems.
 #
-# WHAT IT DOES:
-# Assigns a unique ID (correlation ID) to each request/operation that flows
-# through multiple services or functions. Every log message includes this ID,
-# making it trivial to trace a single request across an entire system.
-#
-# WHEN TO USE IT:
-# - Microservices architectures where a request touches multiple services
-# - Async systems where logs from different operations interleave
-# - Debugging production issues that span multiple components
-# - Any system where you need end-to-end request visibility
+# WHEN TO USE:
+#   - Microservices architectures where requests span multiple services
+#   - Async workflows where operations are processed in separate threads/processes
+#   - Debugging production issues by filtering logs for a specific request
+#   - Auditing and compliance tracking
 #
 # BEST PRACTICES:
-# - Generate IDs at the system entry point (API gateway, message consumer, etc.)
-# - Propagate IDs via HTTP headers (X-Correlation-ID), message metadata, etc.
-# - Use thread-local or contextvars storage to avoid passing IDs everywhere
-# - Include the ID in ALL log messages, not just errors
-# - Keep IDs short but unique (UUID4 is common)
+#   - Generate IDs at the entry point (API gateway, first service)
+#   - Propagate IDs via headers (HTTP: X-Correlation-ID), message metadata, etc.
+#   - Use thread-local or context-variable storage to avoid passing IDs explicitly
+#   - Include parent/child span relationships for nested operations
+#   - Never reuse IDs; prefer UUID4 for global uniqueness
 
 import uuid
 import logging
-import contextvars
-import time
-import random
+import threading
+from contextvars import ContextVar
+from datetime import datetime
 
-# contextvars.ContextVar stores a value per-context (per-task/thread).
-# This lets us access the correlation ID anywhere without passing it explicitly.
-correlation_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "correlation_id", default="no-correlation-id"
-)
+# ContextVar stores the correlation ID per async task or thread context.
+# Unlike threading.local, ContextVar works correctly with asyncio too.
+correlation_id: ContextVar[str] = ContextVar("correlation_id", default="NO-CORRELATION-ID")
 
 # --- Custom Log Filter ---
-# Injects the current correlation ID into every log record automatically.
+# Injects the current correlation ID into every log record automatically,
+# so callers never need to include it manually in each log call.
 class CorrelationIDFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        record.correlation_id = correlation_id_var.get()
+    def filter(self, record):
+        record.correlation_id = correlation_id.get()
         return True
 
-# Set up logging to include correlation_id in every message
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(correlation_id)s] %(levelname)s %(name)s: %(message)s",
-    datefmt="%H:%M:%S",
-)
+# --- Logger Setup ---
+handler = logging.StreamHandler()
+handler.setFormatter(logging.Formatter(
+    "%(asctime)s [%(correlation_id)s] %(levelname)s %(name)s - %(message)s",
+    datefmt="%H:%M:%S"
+))
+handler.addFilter(CorrelationIDFilter())
+
 logger = logging.getLogger("app")
-logger.addFilter(CorrelationIDFilter())
+logger.setLevel(logging.DEBUG)
+logger.addHandler(handler)
 
 # --- Simulated Service Functions ---
-# These represent different services/layers in a distributed system.
+def payment_service(amount: float):
+    """Simulates a downstream payment microservice."""
+    logger.info(f"Processing payment of ${amount:.2f}")
+    logger.debug("Validating payment credentials...")
+    logger.info("Payment authorized successfully")
 
-def database_service(user_id: int) -> dict:
-    """Simulates a database lookup. Logs use the correlation ID automatically."""
-    logger.info(f"DB: Fetching user record for user_id={user_id}")
-    time.sleep(random.uniform(0.01, 0.05))  # Simulate latency
-    if user_id == 99:
-        logger.warning(f"DB: User {user_id} not found — returning empty record")
-        return {}
-    return {"user_id": user_id, "name": f"User_{user_id}", "balance": random.randint(10, 500)}
+def inventory_service(item: str, qty: int):
+    """Simulates a downstream inventory microservice."""
+    logger.info(f"Reserving {qty}x '{item}' in inventory")
+    logger.debug("Checking warehouse stock levels...")
+    logger.warning(f"Low stock alert: only 3 units of '{item}' remaining")
 
-def payment_service(user: dict, amount: float) -> bool:
-    """Simulates a payment charge. Propagates the same correlation ID."""
-    logger.info(f"PAYMENT: Charging user={user.get('name')} amount=${amount:.2f}")
-    time.sleep(random.uniform(0.01, 0.05))
-    if user.get("balance", 0) < amount:
-        logger.error(f"PAYMENT: Insufficient funds for user={user.get('name')}")
-        return False
-    logger.info(f"PAYMENT: Charge successful for user={user.get('name')}")
-    return True
+def notification_service(user: str):
+    """Simulates sending a confirmation notification."""
+    logger.info(f"Sending order confirmation to user '{user}'")
 
-def handle_request(user_id: int, amount: float) -> None:
+def handle_order(user: str, item: str, qty: int, amount: float):
     """
-    Entry point for a single request.
-    Generates a correlation ID and sets it in context before any work begins.
-    All downstream calls automatically inherit this context.
+    Entry point for an order request. A new correlation ID is generated here
+    and set in the context — all downstream calls automatically inherit it.
     """
-    # Generate a short, unique correlation ID for this request
-    cid = str(uuid.uuid4())[:8]
-    # Set it in the context — all code running after this line in this context sees it
-    token = correlation_id_var.set(cid)
+    request_id = str(uuid.uuid4())          # Generate unique ID for this request
+    token = correlation_id.set(request_id)  # Bind ID to current execution context
 
-    logger.info(f"REQUEST: Handling order for user_id={user_id}, amount=${amount:.2f}")
+    logger.info(f"=== New order received for user '{user}' ===")
     try:
-        user = database_service(user_id)
-        if not user:
-            logger.error("REQUEST: Aborting — user not found")
-            return
-        success = payment_service(user, amount)
-        status = "completed" if success else "failed"
-        logger.info(f"REQUEST: Order {status}")
+        payment_service(amount)
+        inventory_service(item, qty)
+        notification_service(user)
+        logger.info("=== Order completed successfully ===")
     finally:
-        # Reset context to avoid leaking the ID into unrelated code
-        correlation_id_var.reset(token)
+        correlation_id.reset(token)         # Restore previous context (clean up)
 
-# --- Simulate Multiple Concurrent Requests ---
-# In real systems these would be separate threads/tasks; here we run sequentially
-# to show how each request gets its own isolated correlation ID in logs.
-
+# --- Demonstrate Concurrent Requests ---
+# Each thread gets its own correlation ID; logs from different requests
+# are clearly distinguishable even when interleaved.
 if __name__ == "__main__":
-    print("\n=== Simulating 4 incoming requests ===\n")
-    requests = [
-        (42, 75.00),   # Normal purchase
-        (99, 20.
+    orders = [
+        ("alice", "Laptop",     1, 999.99),
+        ("bob",   "Headphones", 2, 149.50),
+        ("carol", "Keyboard",   1,  79.00),
+    ]
+
+    threads = [
+        threading.Thread(target=handle_order, args=order, name=f"order-{i}")
+        for i, order in enumerate(orders)
+    ]
+
+    print("--- Simulating 3 concurrent order requests ---\n")
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print("\n--- All orders processed. Filter logs by correlation ID to trace each request. ---")
