@@ -1,96 +1,91 @@
 """
 Today I Learned Example: Linux Capabilities and Privilege Escalation
-Date: 2026-12-01
+Date: 2026-12-20
 """
 
 #!/usr/bin/env python3
 # Linux Capabilities and Privilege Escalation
 # ============================================
-# Linux capabilities divide root privileges into distinct units that can be
-# independently assigned to processes/files. This is safer than full root
-# access (principle of least privilege). However, misconfigured capabilities
-# are a common privilege escalation vector in CTFs and real-world systems.
+# Linux capabilities divide root privileges into distinct units.
+# Instead of running a process as full root, you can grant specific
+# capabilities (e.g., CAP_NET_BIND_SERVICE to bind ports < 1024).
+# This reduces attack surface compared to full SUID or sudo access.
 #
-# Common dangerous capabilities:
-#   cap_setuid    - Can change UID to 0 (root) -> full privilege escalation
-#   cap_net_raw   - Raw socket access -> network sniffing/spoofing
-#   cap_sys_admin - Broad admin ops -> near-root equivalent
-#   cap_dac_override - Bypass file permission checks -> read any file
-#   cap_sys_ptrace - Trace any process -> memory inspection/injection
+# BEST PRACTICES:
+# - Grant only the minimum capabilities needed (principle of least privilege)
+# - Audit capabilities regularly: getcap -r / 2>/dev/null
+# - Prefer capabilities over SUID binaries
+# - Never grant CAP_SYS_ADMIN or CAP_ALL without strong justification
+# - Use namespaces + capabilities for container isolation
 
 import os
+import sys
 import stat
 import subprocess
-import sys
-import struct
+import ctypes
+import ctypes.util
 
-def check_current_process_capabilities():
+# --- Capability constants (from linux/capability.h) ---
+CAP_CHOWN          = 0   # Change file ownership
+CAP_DAC_OVERRIDE   = 1   # Bypass file read/write/execute permission checks
+CAP_NET_BIND_SERVICE = 10  # Bind to ports below 1024
+CAP_NET_RAW        = 13  # Use RAW and PACKET sockets
+CAP_SYS_ADMIN      = 21  # Wide range of admin operations (dangerous!)
+CAP_SETUID         = 7   # Make arbitrary changes to process UIDs
+CAP_SETGID         = 6   # Make arbitrary changes to process GIDs
+
+CAP_NAMES = {
+    0: "CAP_CHOWN", 1: "CAP_DAC_OVERRIDE", 6: "CAP_SETGID",
+    7: "CAP_SETUID", 10: "CAP_NET_BIND_SERVICE", 13: "CAP_NET_RAW",
+    21: "CAP_SYS_ADMIN",
+}
+
+def check_current_user():
+    """Show real vs effective UID — key to understanding privilege escalation."""
+    real_uid  = os.getuid()
+    eff_uid   = os.geteuid()
+    real_gid  = os.getgid()
+    eff_gid   = os.getegid()
+    print(f"[*] Real UID={real_uid}, Effective UID={eff_uid}")
+    print(f"[*] Real GID={real_gid}, Effective GID={eff_gid}")
+    if eff_uid == 0:
+        print("[!] Running as root (effective) — full privileges active")
+    elif real_uid != eff_uid:
+        print("[!] SUID detected: real != effective UID — potential escalation vector")
+
+def read_proc_capabilities():
     """
-    Read capabilities of the current process from /proc/self/status.
-    CapEff (effective), CapPrm (permitted), CapInh (inheritable) are hex bitmasks.
+    /proc/self/status contains CapPrm (permitted) and CapEff (effective)
+    capability bitmasks. Decoding these reveals what a process can do.
+    Attack scenario: a misconfigured service with CAP_SETUID can escalate to root.
     """
-    print("[*] Current Process Capabilities (/proc/self/status)")
-    print("-" * 50)
-    cap_fields = ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]
+    print("\n[*] Reading capabilities from /proc/self/status:")
     try:
-        with open("/proc/self/status", "r") as f:
+        with open("/proc/self/status") as f:
             for line in f:
-                key = line.split(":")[0].strip()
-                if key in cap_fields:
-                    # Value is a hex bitmask; decode meaningful bits
-                    hex_val = line.split(":")[1].strip()
-                    print(f"  {key}: {hex_val} (decimal: {int(hex_val, 16)})")
-    except PermissionError:
-        print("  [!] Cannot read /proc/self/status")
+                if line.startswith(("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")):
+                    name, hex_val = line.strip().split(":\t")
+                    bitmask = int(hex_val, 16)
+                    active = [CAP_NAMES[b] for b in CAP_NAMES if bitmask & (1 << b)]
+                    print(f"  {name}: {hex_val}  -> {active if active else '(none recognized)'}")
+    except FileNotFoundError:
+        print("  /proc not available (not Linux?)")
 
 def find_files_with_capabilities():
     """
-    Enumerate files with capabilities set using 'getcap'.
-    Dangerous capabilities on binaries allow privilege escalation.
-    Best practice: Audit with 'getcap -r / 2>/dev/null' regularly.
+    Enumerate files with capabilities set — a common privilege escalation path.
+    Example: python3 with cap_setuid+ep can call os.setuid(0) to become root.
+    Run manually: getcap -r / 2>/dev/null
     """
-    print("\n[*] Files with Capabilities Set (requires getcap)")
-    print("-" * 50)
+    print("\n[*] Searching for binaries with capabilities (requires 'getcap'):")
     try:
         result = subprocess.run(
             ["getcap", "-r", "/usr/bin", "/usr/sbin", "/bin", "/sbin"],
             capture_output=True, text=True, timeout=10
         )
-        if result.stdout.strip():
-            for line in result.stdout.strip().split("\n"):
-                print(f"  [FOUND] {line}")
-                # Flag dangerous capabilities
-                dangerous = ["cap_setuid", "cap_net_raw", "cap_sys_admin",
-                             "cap_dac_override", "cap_sys_ptrace", "cap_sys_module"]
-                if any(d in line.lower() for d in dangerous):
-                    print(f"    [!!!] DANGEROUS CAPABILITY DETECTED - potential privesc vector")
-        else:
-            print("  No capabilities found in common binary paths.")
-    except FileNotFoundError:
-        print("  [!] 'getcap' not found. Install: apt install libcap2-bin")
-    except subprocess.TimeoutExpired:
-        print("  [!] getcap timed out")
-
-def demonstrate_cap_setuid_escalation():
-    """
-    EDUCATIONAL: If a Python binary has cap_setuid+ep, an attacker can call
-    os.setuid(0) to become root without knowing the root password.
-    
-    Example attack (DO NOT RUN on production):
-      sudo setcap cap_setuid+ep /usr/bin/python3  # misconfiguration
-      python3 -c "import os; os.setuid(0); os.system('/bin/bash')"
-    
-    Detection: Check python3 capabilities with: getcap /usr/bin/python3
-    Mitigation: Never assign cap_setuid to scripting interpreters.
-    """
-    print("\n[*] cap_setuid Escalation Demo (safe simulation)")
-    print("-" * 50)
-    current_uid = os.getuid()
-    current_euid = os.geteuid()
-    print(f"  Current UID:  {current_uid} ({'root' if current_uid == 0 else 'non-root'})")
-    print(f"  Current EUID: {current_euid} ({'root' if current_euid == 0 else 'non-root'})")
-    if current_euid == 0:
-        print("  [!] Running as root - cap_setuid would be redundant here")
-    else:
-        print("  [*] If this Python binary had cap_setuid, attacker could call:")
-        print("      os.setuid(0
+        output = result.stdout.strip()
+        print(output if output else "  No capabilities found in common dirs")
+        if "cap_setuid" in output or "cap_sys_admin" in output:
+            print("[!] DANGEROUS: cap_setuid or cap_sys_admin found — escalation possible!")
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        print("
