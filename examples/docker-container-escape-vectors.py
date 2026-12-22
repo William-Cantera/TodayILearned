@@ -1,12 +1,12 @@
 """
 Today I Learned Example: Docker Container Escape Vectors
-Date: 2026-12-13
+Date: 2026-12-21
 """
 
 #!/usr/bin/env python3
 """
-Educational demonstration: Docker Container Escape Vectors
-This script illustrates common container escape vectors for security education.
+Docker Container Escape Vectors - Educational Demonstration
+This script demonstrates common container escape vectors for security education.
 Understanding these vectors helps defenders harden container deployments.
 USE ONLY IN AUTHORIZED ENVIRONMENTS - Never test against systems you don't own.
 """
@@ -15,85 +15,83 @@ import os
 import stat
 import subprocess
 import sys
-
-# =============================================================================
-# PATTERN: Docker Container Escape Vectors
-# PURPOSE: Demonstrate how misconfigured containers can be exploited
-# USE CASE: Security audits, penetration testing (authorized), hardening guides
-# BEST PRACTICE: Run containers with least privilege, read-only filesystems,
-#                drop all capabilities, use seccomp/AppArmor profiles
-# =============================================================================
+import platform
 
 def check_privileged_mode():
     """
-    Vector 1: Privileged Container Escape
-    A --privileged container has full host capabilities and can mount host devices.
-    Attackers can mount the host filesystem via /dev/sdX or cgroup release_agent.
-    Defense: Never run containers with --privileged unless absolutely necessary.
+    Privileged containers have full host capabilities.
+    When --privileged is set, the container can mount host filesystems,
+    access all devices, and load kernel modules - effectively escaping isolation.
+    Best practice: NEVER run production containers with --privileged.
     """
-    print("\n[Vector 1] Checking for privileged container mode...")
-    # Check if container has SYS_ADMIN capability (key indicator of --privileged)
+    print("\n[1] Checking for Privileged Mode...")
+    # /proc/self/status contains CapEff (effective capabilities)
+    # A fully privileged container shows CapEff: 0000003fffffffff or similar full mask
     try:
-        with open("/proc/self/status", "r") as f:
+        with open("/proc/self/status") as f:
             for line in f:
-                if line.startswith("CapEff:"):
-                    # CapEff: ffffffffffffffff means all capabilities (privileged)
-                    cap_hex = int(line.split(":")[1].strip(), 16)
-                    # SYS_ADMIN is bit 21; full caps = 0xffffffffffffffff
-                    is_privileged = cap_hex == 0xffffffffffffffff
-                    print(f"  Effective Capabilities (hex): {hex(cap_hex)}")
-                    print(f"  Privileged mode detected: {is_privileged}")
+                if line.startswith("CapEff"):
+                    cap_value = int(line.split(":")[1].strip(), 16)
+                    # 0x3FFFFFFFFF = all capabilities enabled (dangerous)
+                    is_privileged = cap_value >= 0x3FFFFFFFFF
+                    print(f"  CapEff: {hex(cap_value)} | Privileged: {is_privileged}")
                     if is_privileged:
-                        print("  [!] RISK: Can mount host block devices and escape via cgroups")
+                        print("  [!] Container appears privileged - host device access possible!")
     except FileNotFoundError:
-        print("  Not running on Linux or /proc unavailable")
+        print("  [i] Not running on Linux - skipping capability check.")
 
-def check_docker_socket():
+def check_docker_socket_exposure():
     """
-    Vector 2: Exposed Docker Socket
-    If /var/run/docker.sock is mounted inside a container, an attacker can
-    spawn new privileged containers that mount the host filesystem.
-    Defense: Never mount the Docker socket into containers.
+    Exposing /var/run/docker.sock inside a container is a critical escape vector.
+    With socket access, an attacker can spawn a NEW privileged container that
+    mounts the host filesystem, achieving full host compromise.
+    Best practice: Never mount the Docker socket into containers.
     """
-    print("\n[Vector 2] Checking for exposed Docker socket...")
-    docker_sock = "/var/run/docker.sock"
-    if os.path.exists(docker_sock):
-        sock_stat = os.stat(docker_sock)
-        is_writable = bool(sock_stat.st_mode & stat.S_IWOTH) or os.access(docker_sock, os.W_OK)
-        print(f"  Docker socket found: {docker_sock}")
-        print(f"  Writable by current user: {is_writable}")
-        if is_writable:
-            print("  [!] RISK: Can create privileged containers mounting host / filesystem")
+    print("\n[2] Checking for Docker Socket Exposure...")
+    socket_path = "/var/run/docker.sock"
+    if os.path.exists(socket_path):
+        s = os.stat(socket_path)
+        # Check if the socket is writable by current user
+        writable = bool(s.st_mode & stat.S_IWOTH) or os.access(socket_path, os.W_OK)
+        print(f"  [!] Docker socket found at {socket_path} | Writable: {writable}")
+        print("  [!] An attacker could: docker run -v /:/host --privileged alpine chroot /host")
     else:
-        print("  Docker socket not found (good)")
-
-def check_host_pid_namespace():
-    """
-    Vector 3: Shared Host PID Namespace (--pid=host)
-    Sharing the host PID namespace allows the container to see and potentially
-    interact with host processes, inject into them, or read their /proc entries.
-    Defense: Never use --pid=host in production containers.
-    """
-    print("\n[Vector 3] Checking for shared host PID namespace...")
-    # PID 1 in a container is typically the container init process
-    # If PID 1 is a host system process (e.g., systemd), namespace is shared
-    try:
-        result = subprocess.run(["cat", "/proc/1/comm"], capture_output=True, text=True)
-        pid1_name = result.stdout.strip()
-        print(f"  PID 1 process name: {pid1_name}")
-        host_inits = ["systemd", "init", "launchd"]
-        if pid1_name in host_inits:
-            print(f"  [!] RISK: Shared host PID namespace detected (PID 1 = {pid1_name})")
-        else:
-            print(f"  Container has isolated PID namespace (PID 1 = {pid1_name})")
-    except Exception as e:
-        print(f"  Could not determine PID namespace: {e}")
+        print("  [+] Docker socket NOT exposed - good.")
 
 def check_sensitive_mounts():
     """
-    Vector 4: Sensitive Host Path Mounts
-    Mounting sensitive host paths (/etc, /root, /sys/fs/cgroup) gives
-    attackers read/write access to host configuration and secrets.
-    Defense: Audit all volume mounts; use read-only mounts where possible.
+    Containers that mount sensitive host paths (/etc, /proc, /sys, host root /)
+    can read/write critical host files. Mounting /proc/sysrq-trigger or
+    /sys/kernel/debug gives kernel-level access.
+    Best practice: Use read-only mounts and avoid mounting sensitive host paths.
     """
-    print("\n[Vector 4] Checking for sensitive host path m
+    print("\n[3] Checking for Sensitive Host Mounts...")
+    dangerous_mounts = ["/etc/shadow", "/etc/crontab", "/root", "/proc/sysrq-trigger",
+                        "/sys/kernel/debug", "/host", "/hostfs"]
+    try:
+        with open("/proc/mounts") as f:
+            mounts_data = f.read()
+        for path in dangerous_mounts:
+            if path in mounts_data:
+                print(f"  [!] Sensitive path mounted: {path}")
+    except FileNotFoundError:
+        print("  [i] /proc/mounts not available on this platform.")
+
+def check_namespace_isolation():
+    """
+    Containers should run in separate PID, network, and mount namespaces.
+    If a container shares the host PID namespace (--pid=host), it can
+    send signals to host processes or ptrace them for code injection.
+    Best practice: Never use --pid=host, --network=host, or --ipc=host in production.
+    """
+    print("\n[4] Checking Namespace Isolation...")
+    # Compare container's PID namespace inode with expected isolation
+    # In a properly isolated container, /proc/1/ns/pid differs from host init
+    try:
+        ns_pid = os.readlink("/proc/self/ns/pid")
+        ns_net = os.readlink("/proc/self/ns/net")
+        print(f"  PID namespace : {ns_pid}")
+        print(f"  NET namespace : {ns_net}")
+        # PID 1 in isolated container should be container's init, not host's
+        result = subprocess.run(["cat", "/proc/1/cmdline"], capture_output=True, text=True)
+        pid1_cmd = result.stdout.replace('\x00', ' ').strip()
