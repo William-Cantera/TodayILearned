@@ -4,36 +4,44 @@
 
 ## Summary / Problem Statement
 
-Granting overly broad IAM permissions (e.g., `"Action": "*"` or `"Resource": "*"`) is one of the most common AWS security mistakes. When a role or user is compromised, excessive permissions dramatically expand the blast radius. The **principle of least privilege** means granting only the exact permissions needed — nothing more.
+Granting overly broad IAM permissions (e.g., `"Action": "*"` or attaching `AdministratorAccess` to a Lambda role) is one of the most common AWS security mistakes. Today I dug into how to properly scope IAM policies using the **least privilege principle** — giving an identity only the permissions it needs, nothing more.
 
 ---
 
 ## Key Concepts & Technical Details
 
-- **IAM Policy Structure**: Policies are JSON documents with `Effect`, `Action`, `Resource`, and optional `Condition` blocks. Every element you tighten reduces exposure.
+**Least Privilege** means starting with zero permissions and adding only what is explicitly required.
 
-- **Least Privilege in Practice**:
-  - Scope `Action` to specific API calls (e.g., `s3:GetObject` instead of `s3:*`)
-  - Scope `Resource` to specific ARNs (e.g., `arn:aws:s3:::my-bucket/*` instead of `*`)
-  - Use `Condition` keys to restrict by IP, MFA status, or request time
+- **IAM Policy Structure** — Every policy is built from statements containing:
+  - `Effect`: `Allow` or `Deny`
+  - `Action`: specific API calls (e.g., `s3:GetObject`)
+  - `Resource`: the exact ARN(s) the action applies to
+  - `Condition`: optional constraints (e.g., MFA required, IP range)
 
-- **IAM Access Analyzer**: AWS's built-in tool that generates **policy recommendations** based on actual CloudTrail activity. It can auto-generate a least-privilege policy from real usage over a time window.
+- **Resource-Level Scoping** — Instead of `"Resource": "*"`, target exact ARNs:
+  ```json
+  "Resource": "arn:aws:s3:::my-bucket/uploads/*"
+  ```
 
-- **Permission Boundaries**: A guardrail layer that caps the *maximum* permissions an identity can have, even if their policy grants more. Critical for delegated admin scenarios.
+- **IAM Access Analyzer** — Automatically reviews policies and flags overly permissive rules or unused permissions. Run it regularly, especially before production deployments.
 
-- **Service Control Policies (SCPs)**: In AWS Organizations, SCPs act as organization-wide guardrails — they don't grant permissions but *limit* what member accounts can do.
+- **Permission Boundaries** — A guardrail that caps the *maximum* permissions a role can have, even if its attached policies are broader. Useful for delegating role creation to developers safely.
+
+- **Service Control Policies (SCPs)** — At the AWS Organizations level, SCPs enforce account-wide permission ceilings regardless of individual IAM policies.
+
+- **IAM Policy Simulator** — Test what a principal can and cannot do before deploying changes.
 
 ---
 
 ## Practical Takeaway / Real-world Gotcha
 
-> **Gotcha**: IAM policies are *additive* — if a user belongs to multiple groups, all permissions combine. A tightly scoped inline policy means nothing if a permissive group policy overrides it.
+> **Gotcha:** Wildcard actions on a specific resource still expose more than you think.
 
-**Actionable steps:**
+A policy like `"Action": "s3:*"` on a single bucket still grants `s3:DeleteBucket` and `s3:PutBucketPolicy` — both destructive. Always enumerate only the actions your workload actually calls.
 
-- Start with **AWS Managed Policies** for speed, then refine with customer-managed policies once usage patterns are clear
-- Run **IAM Access Analyzer** after 2–4 weeks of production traffic to right-size permissions based on evidence
-- Regularly audit with `aws iam generate-service-last-accessed-details` to identify and remove stale permissions
-- Never attach `AdministratorAccess` to application roles — reserve it for break-glass human users only
+**Workflow to adopt:**
+- Enable **CloudTrail** → let the service run for a few days
+- Use **IAM Access Analyzer with CloudTrail data** to generate a least-privilege policy based on *actual* usage
+- Replace the broad policy with the generated one and iterate
 
-Least privilege is a *process*, not a one-time configuration.
+Start permissive during development, but **tighten before merge to `main`**.
