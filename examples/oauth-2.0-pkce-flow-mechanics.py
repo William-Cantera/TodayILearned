@@ -1,62 +1,49 @@
 """
 Today I Learned Example: OAuth 2.0 PKCE Flow Mechanics
-Date: 2026-12-04
+Date: 2026-12-27
 """
 
 # OAuth 2.0 PKCE (Proof Key for Code Exchange) Flow Mechanics
-# ================================================================
-# PKCE (RFC 7636) is an extension to the Authorization Code flow that prevents
+# PKCE is an extension to the Authorization Code flow that prevents
 # authorization code interception attacks. It's essential for:
-# - Mobile/native apps that can't securely store client secrets
-# - Single-page applications (SPAs)
-# - Any public client where the client secret would be exposed
-#
-# HOW IT WORKS:
-# 1. Client generates a random "code_verifier"
-# 2. Client creates a "code_challenge" by hashing the verifier (SHA-256)
-# 3. Client sends code_challenge with the authorization request
-# 4. Auth server stores the challenge, returns authorization code
-# 5. Client sends code_verifier when exchanging code for tokens
-# 6. Auth server verifies: SHA256(verifier) == stored challenge
-# This proves the token requester is the same entity that started the flow
+# - Public clients (mobile apps, SPAs) that cannot securely store client secrets
+# - Any OAuth flow where the redirect URI could be intercepted
+# - Best practice even for confidential clients (RFC 7636)
 
-import os
 import hashlib
 import base64
-import urllib.parse
 import secrets
+import urllib.parse
+import json
 
-# ── Step 1: Generate the Code Verifier ───────────────────────────────────────
-# The code_verifier is a high-entropy cryptographic random string.
-# RFC 7636 requires: 43-128 characters, URL-safe chars [A-Z a-z 0-9 - . _ ~]
-# BEST PRACTICE: Use at least 32 random bytes (gives 43+ base64url chars)
+# --- STEP 1: Generate Code Verifier ---
+# The code verifier is a cryptographically random string (43-128 chars)
+# It must use unreserved URI characters: [A-Z] / [a-z] / [0-9] / "-" / "." / "_" / "~"
+# BEST PRACTICE: Use at least 32 bytes of entropy (secrets module guarantees this)
 
-def generate_code_verifier(length_bytes: int = 32) -> str:
-    """Generate a cryptographically secure random code verifier."""
-    # secrets.token_bytes is the correct tool — never use random.randbytes here
-    random_bytes = secrets.token_bytes(length_bytes)
-    # base64url encoding (no padding) produces URL-safe characters
-    verifier = base64.urlsafe_b64encode(random_bytes).rstrip(b"=").decode("ascii")
-    print(f"[1] Code Verifier  : {verifier}")
-    print(f"    Length         : {len(verifier)} chars (RFC min=43, max=128)")
-    return verifier
+def generate_code_verifier(length: int = 64) -> str:
+    """Generate a high-entropy random code verifier."""
+    # secrets.token_urlsafe returns base64url-encoded random bytes
+    # This satisfies the unreserved character requirement automatically
+    return secrets.token_urlsafe(length)
 
-# ── Step 2: Derive the Code Challenge ────────────────────────────────────────
-# The challenge is sent to the auth server BEFORE the flow begins.
-# S256 method: code_challenge = BASE64URL(SHA256(ASCII(code_verifier)))
-# BEST PRACTICE: Always use S256 — "plain" method offers no real protection
+# --- STEP 2: Generate Code Challenge ---
+# The code challenge is a transformed version of the verifier sent in the auth request
+# Two methods exist:
+#   - S256 (REQUIRED to support, RECOMMENDED): SHA-256 hash, then base64url encode
+#   - plain (fallback only if S256 not supported): challenge == verifier (avoid this)
 
 def generate_code_challenge(verifier: str) -> str:
-    """Derive the PKCE code challenge from the verifier using SHA-256."""
+    """Derive the S256 code challenge from the verifier."""
+    # Encode verifier as ASCII bytes, hash with SHA-256
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    # Base64url encode WITHOUT padding (RFC 4648 §5, padding stripped per RFC 7636)
     challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-    print(f"[2] Code Challenge : {challenge}")
-    print(f"    Method         : S256 (SHA-256 hash of verifier)")
     return challenge
 
-# ── Step 3: Build the Authorization URL ──────────────────────────────────────
-# This URL is opened in the user's browser. The auth server stores the
-# code_challenge tied to the session so it can verify later.
+# --- STEP 3: Build Authorization URL ---
+# The client sends the code_challenge and code_challenge_method to the auth server
+# The server stores the challenge, associates it with the issued auth code
 
 def build_authorization_url(
     auth_endpoint: str,
@@ -64,33 +51,58 @@ def build_authorization_url(
     redirect_uri: str,
     scope: str,
     code_challenge: str,
-) -> tuple[str, str]:
-    """Construct the authorization URL with PKCE parameters."""
-    state = secrets.token_urlsafe(16)   # CSRF protection — always include state
+    state: str,
+) -> str:
+    """Construct the authorization request URL."""
     params = {
-        "response_type": "code",
-        "client_id":     client_id,
-        "redirect_uri":  redirect_uri,
-        "scope":         scope,
-        "state":         state,
-        "code_challenge":        code_challenge,
-        "code_challenge_method": "S256",
+        "response_type": "code",          # We want an authorization code
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "scope": scope,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",   # Always prefer S256 over plain
+        "state": state,                    # CSRF protection token
     }
-    url = f"{auth_endpoint}?{urllib.parse.urlencode(params)}"
-    print(f"[3] Authorization URL (open in browser):\n    {url}")
-    print(f"    State (store for CSRF check): {state}")
-    return url, state
+    return f"{auth_endpoint}?{urllib.parse.urlencode(params)}"
 
-# ── Step 4: Simulate Token Exchange ──────────────────────────────────────────
-# After the user authenticates, the server returns an authorization code.
-# The client exchanges it for tokens by sending the ORIGINAL code_verifier.
-# The server recomputes SHA256(verifier) and compares to stored challenge.
+# --- STEP 4: Simulate Token Exchange Request Body ---
+# After the user authenticates and the server redirects back with an auth code,
+# the client exchanges the code for tokens by sending the ORIGINAL code_verifier
+# The server recomputes the challenge and compares — no secret needed!
 
-def build_token_request_body(
-    code: str, verifier: str, client_id: str, redirect_uri: str
+def build_token_request(
+    client_id: str,
+    redirect_uri: str,
+    auth_code: str,
+    code_verifier: str,
 ) -> dict:
-    """Build the POST body for the token endpoint (code + verifier)."""
-    body = {
-        "grant_type":    "authorization_code",
-        "code":          code,
-        "redirect_uri":  redirect_uri,
+    """Build the token endpoint POST parameters."""
+    return {
+        "grant_type": "authorization_code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "code": auth_code,
+        "code_verifier": code_verifier,    # Proves possession without a secret
+    }
+
+# --- DEMO: Walk through the entire PKCE flow ---
+
+if __name__ == "__main__":
+    # Simulate client configuration
+    CLIENT_ID = "my-public-spa-client"
+    REDIRECT_URI = "https://myapp.example.com/callback"
+    AUTH_ENDPOINT = "https://auth.example.com/oauth/authorize"
+    SCOPE = "openid profile email"
+
+    # 1. Generate PKCE pair (done fresh for every authorization request)
+    verifier = generate_code_verifier()
+    challenge = generate_code_challenge(verifier)
+    state = secrets.token_urlsafe(16)      # Fresh CSRF token per request
+
+    print("=== PKCE Flow Demonstration ===\n")
+    print(f"[1] Code Verifier  : {verifier[:40]}... (len={len(verifier)})")
+    print(f"[2] Code Challenge : {challenge}")
+    print(f"[3] State (CSRF)   : {state}\n")
+
+    # 2. Build and display the authorization URL sent to the browser
+    auth
