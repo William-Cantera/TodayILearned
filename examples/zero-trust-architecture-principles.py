@@ -1,100 +1,115 @@
 """
 Today I Learned Example: Zero Trust Architecture Principles
-Date: 2026-11-06
+Date: 2026-12-29
 """
 
-# Zero Trust Architecture Principles Demo
-# "Never Trust, Always Verify" - every request must be authenticated,
-# authorized, and validated regardless of network location or previous access.
+# Zero Trust Architecture Principles - Educational Python Demo
+# Zero Trust = "Never Trust, Always Verify"
+# Every request must be authenticated, authorized, and validated
+# regardless of where it originates (inside or outside the network).
 #
 # Core principles demonstrated:
-# 1. Verify explicitly - always authenticate and authorize
-# 2. Least privilege access - grant minimum required permissions
-# 3. Assume breach - log everything, validate all inputs
-#
-# Use when: building APIs, microservices, or any system where
-# internal components must not blindly trust each other.
+# 1. Verify explicitly (always authenticate and authorize)
+# 2. Use least privilege access (minimal permissions)
+# 3. Assume breach (validate everything, log everything)
 
 import hashlib
 import hmac
 import time
-import json
+import uuid
 import logging
 from functools import wraps
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("ZeroTrust")
+# --- Setup structured audit logging (Assume Breach: log everything) ---
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+audit_log = logging.getLogger("zero_trust_audit")
 
-# Simulated token store: token -> {user, roles, expires_at}
-# In production, use a secure token service (e.g., OAuth2/JWT with short TTLs)
-TOKEN_STORE = {}
-SECRET_KEY = b"super-secret-key-store-in-env-not-here"
+# --- Simulated credential store (hashed secrets, never plaintext) ---
+# Best Practice: Store only hashed credentials, never raw secrets
+SECRET_KEY = b"super-secret-signing-key-change-in-prod"
+USERS = {
+    "alice": {"role": "admin",    "password_hash": hashlib.sha256(b"alicepass").hexdigest()},
+    "bob":   {"role": "readonly", "password_hash": hashlib.sha256(b"bobpass").hexdigest()},
+}
 
-def issue_token(user_id: str, roles: list[str], ttl_seconds: int = 30) -> str:
-    """Issue a short-lived, HMAC-signed token. Short TTLs limit blast radius on compromise."""
-    payload = f"{user_id}:{','.join(roles)}:{time.time()}"
-    signature = hmac.new(SECRET_KEY, payload.encode(), hashlib.sha256).hexdigest()
-    token = f"{payload}:{signature}"
-    TOKEN_STORE[token] = {"user": user_id, "roles": roles, "expires_at": time.time() + ttl_seconds}
-    logger.info(f"Token issued for user='{user_id}' roles={roles} ttl={ttl_seconds}s")
+# --- Resource permission map (Least Privilege) ---
+# Each role only gets the minimum access it needs — nothing more
+PERMISSIONS = {
+    "admin":    {"read", "write", "delete"},
+    "readonly": {"read"},
+}
+
+# --- Token store: short-lived tokens (Verify Explicitly) ---
+# Tokens expire quickly to limit blast radius if compromised
+active_tokens: dict[str, dict] = {}
+TOKEN_TTL_SECONDS = 30  # Very short-lived for demo purposes
+
+def issue_token(username: str, password: str) -> str | None:
+    """Authenticate user and issue a short-lived signed token."""
+    user = USERS.get(username)
+    if not user:
+        audit_log.warning(f"AUTH_FAIL: Unknown user '{username}'")
+        return None
+    expected_hash = hashlib.sha256(password.encode()).hexdigest()
+    # Use hmac.compare_digest to prevent timing attacks
+    if not hmac.compare_digest(user["password_hash"], expected_hash):
+        audit_log.warning(f"AUTH_FAIL: Bad password for '{username}'")
+        return None
+    token = str(uuid.uuid4())
+    active_tokens[token] = {
+        "username": username,
+        "role": user["role"],
+        "issued_at": time.time(),
+    }
+    audit_log.info(f"TOKEN_ISSUED: user='{username}' role='{user['role']}'")
     return token
 
 def verify_token(token: str) -> dict | None:
-    """Verify token existence, signature integrity, and expiry. Never trust stale tokens."""
-    entry = TOKEN_STORE.get(token)
-    if not entry:
-        logger.warning("Token verification failed: unknown token")
+    """Verify token exists and has not expired (Verify Explicitly)."""
+    claims = active_tokens.get(token)
+    if not claims:
+        audit_log.warning("TOKEN_FAIL: Token not found or already revoked")
         return None
-    if time.time() > entry["expires_at"]:
-        del TOKEN_STORE[token]  # Purge expired tokens immediately
-        logger.warning(f"Token expired for user='{entry['user']}'")
+    if time.time() - claims["issued_at"] > TOKEN_TTL_SECONDS:
+        del active_tokens[token]  # Revoke expired token immediately
+        audit_log.warning(f"TOKEN_EXPIRED: user='{claims['username']}'")
         return None
-    # Re-verify HMAC signature to detect tampering
-    parts = token.rsplit(":", 1)
-    expected_sig = hmac.new(SECRET_KEY, parts[0].encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected_sig, parts[1]):
-        logger.warning("Token verification failed: signature mismatch (possible tampering)")
-        return None
-    return entry
+    return claims
 
-def require_roles(*required_roles):
-    """Decorator enforcing least-privilege: caller must hold ALL required roles.
-    Principle: grant minimum permissions needed, deny by default."""
+def zero_trust_guard(required_permission: str):
+    """Decorator enforcing Zero Trust on every function call.
+    No action is taken without fresh token verification + permission check."""
     def decorator(func):
         @wraps(func)
         def wrapper(token: str, *args, **kwargs):
-            identity = verify_token(token)
-            if not identity:
-                raise PermissionError("Access denied: invalid or expired token")
-            missing = [r for r in required_roles if r not in identity["roles"]]
-            if missing:
-                logger.warning(f"Authorization failed: user='{identity['user']}' missing roles={missing}")
-                raise PermissionError(f"Access denied: missing roles {missing}")
-            logger.info(f"Access granted: user='{identity['user']}' -> {func.__name__}()")
+            claims = verify_token(token)
+            if not claims:
+                return "ACCESS DENIED: Invalid or expired token"
+            role = claims["role"]
+            if required_permission not in PERMISSIONS.get(role, set()):
+                audit_log.warning(
+                    f"AUTHZ_FAIL: user='{claims['username']}' role='{role}' "
+                    f"tried '{required_permission}'"
+                )
+                return f"ACCESS DENIED: '{role}' cannot '{required_permission}'"
+            audit_log.info(
+                f"ACCESS_GRANTED: user='{claims['username']}' action='{required_permission}'"
+            )
             return func(token, *args, **kwargs)
         return wrapper
     return decorator
 
-def validate_input(data: dict) -> dict:
-    """Always validate and sanitize inputs - assume all data is hostile (assume breach)."""
-    if not isinstance(data, dict):
-        raise ValueError("Input must be a dictionary")
-    return {k: str(v)[:256] for k, v in data.items() if isinstance(k, str)}  # Sanitize
+# --- Protected resources using the Zero Trust guard ---
+@zero_trust_guard("read")
+def read_data(token, resource="database"):
+    return f"Data from '{resource}': [record1, record2]"
 
-@require_roles("admin")
-def delete_resource(token: str, resource_id: str) -> str:
-    resource_id = validate_input({"id": resource_id})["id"]
-    return f"Resource '{resource_id}' deleted"
+@zero_trust_guard("write")
+def write_data(token, payload="new_record"):
+    return f"Written to store: '{payload}'"
 
-@require_roles("reader")
-def read_data(token: str, query: str) -> str:
-    query = validate_input({"q": query})["q"]
-    return f"Data for query='{query}': [record1, record2]"
-
-# --- Demo ---
-if __name__ == "__main__":
-    print("\n=== Zero Trust Demo ===\n")
-    admin_token = issue_token("alice", ["admin", "reader"])
-    reader_token = issue_token("bob", ["reader"])
-
-    print(read_data(admin_token, "SELECT * FROM orders"))
+@zero_trust_guard("delete")
+def delete_data(token, record_id="rec_
