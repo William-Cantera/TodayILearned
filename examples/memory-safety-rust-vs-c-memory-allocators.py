@@ -1,101 +1,109 @@
 """
 Today I Learned Example: Memory Safety: Rust vs C Memory Allocators
-Date: 2026-12-09
+Date: 2026-12-29
 """
 
 # Memory Safety: Rust vs C Memory Allocators
 # This script demonstrates memory safety concepts by simulating how
-# Rust's ownership model prevents memory errors that are common in C.
-# We use Python to MODEL these behaviors (Python itself is memory-safe),
-# showing what happens conceptually in each language.
+# Rust's ownership model prevents common C memory errors like
+# use-after-free, double-free, and buffer overflows.
 
 import ctypes
 import sys
-from collections import defaultdict
+from typing import Optional
 
 # =============================================================================
-# SIMULATING C-STYLE MEMORY MANAGEMENT (Manual, Unsafe)
-# In C, the programmer manually calls malloc/free. Errors are common:
-# - Use-after-free: accessing memory after it's been freed
-# - Double-free: freeing the same memory twice
-# - Memory leaks: forgetting to free allocated memory
+# SIMULATING C-STYLE MEMORY MANAGEMENT (Unsafe, error-prone)
+# C allocators use malloc/free with no ownership tracking.
+# This leads to dangling pointers, double-frees, and leaks.
 # =============================================================================
 
 class CStyleAllocator:
-    """Simulates C's manual memory allocator with common pitfalls."""
+    """Simulates C malloc/free behavior - tracks allocations manually."""
     
     def __init__(self):
-        self.heap = {}          # address -> (data, is_freed)
-        self.next_addr = 1000   # simulated memory addresses
-        self.leak_tracker = defaultdict(int)
+        self.allocations = {}   # address -> (data, freed) — C has NO such tracking!
+        self._next_addr = 1000  # Simulated memory addresses
     
-    def malloc(self, size, label="unknown"):
-        """Allocate memory — programmer must remember to free it."""
-        addr = self.next_addr
-        self.next_addr += size
-        self.heap[addr] = {"data": bytearray(size), "freed": False, "label": label}
-        self.leak_tracker[addr] += 1
-        print(f"  [C malloc]  Allocated {size} bytes at addr={addr} ({label})")
+    def malloc(self, size: int) -> int:
+        """Allocate memory, return raw address (like C malloc)."""
+        addr = self._next_addr
+        self._next_addr += size
+        self.allocations[addr] = (bytearray(size), False)
+        print(f"  [C malloc]  Allocated {size} bytes at address {addr:#06x}")
         return addr
     
-    def free(self, addr):
-        """Free memory — no protection against double-free or use-after-free."""
-        if addr not in self.heap:
-            raise RuntimeError(f"  [C free] CORRUPTION: addr={addr} was never allocated!")
-        if self.heap[addr]["freed"]:
-            # DOUBLE-FREE BUG: Undefined behavior in real C, often exploitable
-            raise RuntimeError(f"  [C free] DOUBLE-FREE BUG at addr={addr}! Undefined behavior!")
-        self.heap[addr]["freed"] = True
-        del self.leak_tracker[addr]
-        print(f"  [C free]   Freed memory at addr={addr}")
+    def free(self, addr: int):
+        """Free memory — C does NOT prevent double-free or use-after-free!"""
+        if addr not in self.allocations:
+            print(f"  [C free]    ERROR: Invalid address {addr:#06x}! Undefined behavior!")
+            return
+        _, already_freed = self.allocations[addr]
+        if already_freed:
+            print(f"  [C free]    DOUBLE-FREE at {addr:#06x}! Heap corruption!")  # Bug!
+        else:
+            self.allocations[addr] = (self.allocations[addr][0], True)
+            print(f"  [C free]    Freed {addr:#06x} (dangling pointer still exists!)")
     
-    def read(self, addr):
-        """Read from memory — no check if it was freed (use-after-free)."""
-        if addr not in self.heap:
-            raise RuntimeError(f"  [C read] SEGFAULT: addr={addr} not allocated!")
-        if self.heap[addr]["freed"]:
-            # USE-AFTER-FREE: Reading freed memory — undefined behavior in C
-            raise RuntimeError(f"  [C read] USE-AFTER-FREE at addr={addr}! Security vulnerability!")
-        return self.heap[addr]["data"]
-    
-    def check_leaks(self):
-        leaked = len(self.leak_tracker)
-        if leaked:
-            print(f"  [C leak]   MEMORY LEAK: {leaked} allocation(s) never freed! {list(self.leak_tracker.keys())}")
-        return leaked
+    def read(self, addr: int) -> Optional[bytearray]:
+        """C allows reading freed memory — use-after-free vulnerability!"""
+        if addr in self.allocations:
+            data, freed = self.allocations[addr]
+            if freed:
+                print(f"  [C read]    USE-AFTER-FREE at {addr:#06x}! Security vulnerability!")
+            return data  # Returns garbage or exploitable data
+        return None
 
 # =============================================================================
-# SIMULATING RUST-STYLE OWNERSHIP (Safe, Compile-time Checked)
-# Rust enforces: one owner, borrow checker prevents dangling references.
-# Errors caught at COMPILE TIME, not runtime crashes.
+# SIMULATING RUST-STYLE MEMORY MANAGEMENT (Safe, ownership-based)
+# Rust enforces single ownership: only ONE owner, freed when owner drops.
+# The borrow checker prevents use-after-free and double-free at compile time.
 # =============================================================================
 
-class RustStyleAllocator:
-    """Simulates Rust's ownership model — errors caught before they happen."""
+class RustStyleOwner:
+    """Simulates Rust's ownership model — one owner, automatic drop."""
     
-    def __init__(self):
-        self.heap = {}
-        self.next_addr = 2000
-        self.owners = {}  # addr -> owner_name (only ONE owner allowed)
+    def __init__(self, size: int, allocator: dict):
+        self._addr = id(self)         # Unique address tied to this owner
+        self._data = bytearray(size)
+        self._dropped = False
+        self._registry = allocator    # Shared registry to enforce uniqueness
+        self._registry[self._addr] = self
+        print(f"  [Rust alloc] Allocated {size} bytes, owner={self._addr:#06x}")
     
-    def allocate(self, size, owner):
-        """Box<T> equivalent — one owner, automatically freed when owner drops."""
-        addr = self.next_addr
-        self.next_addr += size
-        self.heap[addr] = {"data": bytearray(size), "dropped": False}
-        self.owners[addr] = owner
-        print(f"  [Rust alloc] Allocated {size} bytes at addr={addr}, owner='{owner}'")
-        return addr
+    def read(self) -> bytearray:
+        """Rust's borrow checker ensures you cannot read after drop."""
+        if self._dropped:
+            raise RuntimeError("USE-AFTER-FREE prevented! Value already dropped.")
+        return self._data
     
-    def move_ownership(self, addr, new_owner):
-        """Rust MOVE semantics — old owner can no longer use the value."""
-        old_owner = self.owners[addr]
-        self.owners[addr] = new_owner
-        print(f"  [Rust move]  Ownership moved from '{old_owner}' -> '{new_owner}'")
-    
-    def drop(self, addr, caller):
-        """Dropping a value — Rust auto-calls this when owner goes out of scope."""
-        if self.heap[addr]["dropped"]:
-            # Rust PREVENTS this at compile time — shown here for contrast
-            raise RuntimeError(f"  [Rust drop] COMPILE ERROR: '{caller}' can't drop already-dropped value!")
-        if self.owners[addr] !=
+    def drop(self):
+        """Explicit drop (Rust does this automatically via RAII/Drop trait)."""
+        if self._dropped:
+            raise RuntimeError("DOUBLE-FREE prevented! Already dropped.")
+        self._dropped = True
+        del self._registry[self._addr]
+        print(f"  [Rust drop]  Freed {self._addr:#06x} — owner invalidated immediately.")
+
+# =============================================================================
+# DEMONSTRATION: Show C bugs vs Rust safety guarantees
+# Best Practice: Always prefer RAII/ownership patterns over manual memory mgmt.
+# =============================================================================
+
+def demonstrate_c_bugs():
+    print("\n--- C Allocator: Demonstrating Memory Bugs ---")
+    c = CStyleAllocator()
+    addr = c.malloc(64)
+    c.free(addr)
+    c.read(addr)       # Use-after-free: C allows this silently
+    c.free(addr)       # Double-free:    C causes heap corruption
+
+def demonstrate_rust_safety():
+    print("\n--- Rust Allocator: Memory Safety Enforced ---")
+    registry = {}
+    owner = RustStyleOwner(64, registry)
+    owner.read()       # OK: owner is alive
+    owner.drop()       # Safe drop
+    try:
+        owner.read()   # Rust would catch this at COMPILE TIME
+    except
