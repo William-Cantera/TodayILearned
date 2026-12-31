@@ -1,111 +1,108 @@
 """
 Today I Learned Example: Cross-Site Request Forgery (CSRF) Defenses
-Date: 2026-12-01
+Date: 2026-12-30
 """
 
 # Cross-Site Request Forgery (CSRF) Defenses
-# CSRF attacks trick authenticated users into unknowingly submitting malicious requests.
-# This script demonstrates core CSRF defense techniques using only the Python standard library.
+# CSRF attacks trick authenticated users into submitting malicious requests.
+# Defense: Generate and validate unpredictable tokens tied to user sessions.
 
 import hmac
 import hashlib
 import secrets
 import time
-from urllib.parse import urlencode, parse_qs
+from urllib.parse import parse_qs
 
-# ─── CONFIGURATION ────────────────────────────────────────────────────────────
-# SECRET_KEY: a long, random server-side secret never exposed to clients.
-# In production, load this from an environment variable or secrets manager.
-SECRET_KEY = secrets.token_bytes(32)
+# --- CSRF Token Generation ---
+# Best Practice: Use a cryptographically secure random secret per application.
+# In production, store SECRET_KEY in environment variables, never in source code.
+SECRET_KEY = secrets.token_hex(32)
 
-TOKEN_EXPIRY_SECONDS = 3600  # Tokens older than 1 hour are rejected.
-
-
-# ─── TOKEN GENERATION ─────────────────────────────────────────────────────────
 def generate_csrf_token(session_id: str) -> str:
     """
-    Generate a signed CSRF token tied to a specific user session.
-
-    Pattern: Synchronizer Token Pattern
-    - A unique, unpredictable token is embedded in every state-changing form.
-    - The server validates the token on POST/PUT/DELETE requests.
-    - Binding the token to session_id prevents token reuse across sessions.
+    Generate a CSRF token bound to a specific session.
+    Pattern: HMAC(secret_key, session_id + timestamp)
+    This ensures the token is:
+      - Unpredictable (tied to secret key)
+      - Session-specific (tied to session_id)
+      - Time-limited (includes a timestamp component)
     """
-    timestamp = str(int(time.time()))
-    random_nonce = secrets.token_hex(16)          # Extra entropy per request
-    raw = f"{session_id}:{timestamp}:{random_nonce}"
-
-    # HMAC-SHA256 signs the payload so the server can verify authenticity
-    # without storing every issued token (stateless verification).
-    signature = hmac.new(SECRET_KEY, raw.encode(), hashlib.sha256).hexdigest()
-    token = f"{raw}:{signature}"
+    # Use a time window (e.g., 1-hour buckets) to allow token rotation
+    # without invalidating tokens mid-session on every page load.
+    time_bucket = str(int(time.time()) // 3600)  # Changes every hour
+    message = f"{session_id}:{time_bucket}".encode()
+    token = hmac.new(SECRET_KEY.encode(), message, hashlib.sha256).hexdigest()
     return token
 
-
-# ─── TOKEN VALIDATION ─────────────────────────────────────────────────────────
-def validate_csrf_token(token: str, session_id: str) -> bool:
+def validate_csrf_token(session_id: str, submitted_token: str) -> bool:
     """
-    Validate a CSRF token submitted with a state-changing request.
-
-    Best practices enforced here:
-    1. Constant-time comparison (hmac.compare_digest) prevents timing attacks.
-    2. Expiry check limits the window of token reuse.
-    3. Session binding ensures a token from user A cannot be used by user B.
+    Validate a submitted CSRF token against the expected value.
+    Best Practice: Use hmac.compare_digest() to prevent timing attacks.
+    Accept current AND previous time window to avoid edge-case rejections
+    (e.g., token generated just before the hour rolls over).
     """
-    try:
-        parts = token.split(":")
-        if len(parts) != 4:
-            return False
-
-        token_session, timestamp_str, nonce, provided_sig = parts
-
-        # 1. Session binding check
-        if token_session != session_id:
-            print("  [REJECT] Token session mismatch.")
-            return False
-
-        # 2. Expiry check
-        age = int(time.time()) - int(timestamp_str)
-        if age > TOKEN_EXPIRY_SECONDS:
-            print("  [REJECT] Token expired.")
-            return False
-
-        # 3. Recompute expected signature and compare in constant time
-        raw = f"{token_session}:{timestamp_str}:{nonce}"
-        expected_sig = hmac.new(SECRET_KEY, raw.encode(), hashlib.sha256).hexdigest()
-
-        if not hmac.compare_digest(expected_sig, provided_sig):
-            print("  [REJECT] Signature mismatch — possible forgery!")
-            return False
-
-        return True
-
-    except (ValueError, OverflowError):
+    if not submitted_token:
         return False
 
+    for time_offset in [0, 1]:  # Check current and previous time window
+        time_bucket = str(int(time.time()) // 3600 - time_offset)
+        message = f"{session_id}:{time_bucket}".encode()
+        expected = hmac.new(SECRET_KEY.encode(), message, hashlib.sha256).hexdigest()
+        # compare_digest prevents timing-based token guessing attacks
+        if hmac.compare_digest(expected, submitted_token):
+            return True
+    return False
 
-# ─── SIMULATION ───────────────────────────────────────────────────────────────
-def simulate_form_submission(session_id: str, token: str, payload: dict) -> None:
-    """Simulate a server receiving a POST form submission."""
-    print(f"\n  Payload : {urlencode(payload)}")
-    print(f"  Session : {session_id}")
-    if validate_csrf_token(token, session_id):
-        print("  [ALLOW]  Request is legitimate — processing form.")
-    else:
-        print("  [BLOCK]  Request rejected as potential CSRF attack.")
+# --- Simulated Server-Side Request Handling ---
 
+def simulate_form_page(session_id: str) -> dict:
+    """Simulate serving an HTML form with an embedded CSRF token."""
+    token = generate_csrf_token(session_id)
+    print(f"[SERVER] Serving form with CSRF token: {token[:16]}... (truncated)")
+    # In real HTML: <input type="hidden" name="csrf_token" value="{token}">
+    return {"csrf_token": token, "action": "transfer", "amount": ""}
 
-# ─── DEMO ─────────────────────────────────────────────────────────────────────
-if __name__ == "__main__":
-    print("=" * 60)
-    print("       CSRF Defense Demo — Synchronizer Token Pattern")
-    print("=" * 60)
+def handle_post_request(session_id: str, raw_post_body: str) -> str:
+    """
+    Simulate processing a POST request.
+    Defense layers demonstrated here:
+      1. CSRF token validation (primary defense)
+      2. Session binding (token is useless without matching session)
+    """
+    params = parse_qs(raw_post_body)
+    submitted_token = params.get("csrf_token", [""])[0]
+    amount = params.get("amount", ["0"])[0]
 
-    alice_session = "session-alice-abc123"
-    token = generate_csrf_token(alice_session)
-    print(f"\n[1] Legitimate request (Alice uses her own token):")
-    simulate_form_submission(alice_session, token, {"action": "transfer", "amount": "100"})
+    if not validate_csrf_token(session_id, submitted_token):
+        # Reject the request — attacker cannot forge a valid token
+        return "403 FORBIDDEN: Invalid or missing CSRF token. Request rejected."
 
-    print(f"\n[2] CSRF attack (Mallory forges a request for Alice's session):")
-    forged_token = generate_csrf_token("session-mallory-xyz")  # Different session
-    simulate_form_submission(alice_session, forged_token, {"action": "transfer", "amount": "9
+    return f"200 OK: Transfer of ${amount} processed successfully."
+
+# --- Demonstration ---
+
+print("=" * 60)
+print("CSRF Defense Demonstration")
+print("=" * 60)
+
+USER_SESSION = "user-session-abc123"
+
+# Step 1: Legitimate user loads the form and gets a CSRF token
+form_data = simulate_form_page(USER_SESSION)
+legit_token = form_data["csrf_token"]
+
+# Step 2: Legitimate user submits the form WITH the CSRF token
+print("\n[SCENARIO 1] Legitimate form submission:")
+legit_body = f"amount=500&csrf_token={legit_token}"
+result = handle_post_request(USER_SESSION, legit_body)
+print(f"[SERVER] Response: {result}")
+
+# Step 3: Attacker forges a request WITHOUT a valid CSRF token
+print("\n[SCENARIO 2] Attacker forged request (no token):")
+attack_body = "amount=9999"
+result = handle_post_request(USER_SESSION, attack_body)
+print(f"[SERVER] Response: {result}")
+
+# Step 4: Attacker uses a fake/random CSRF token
+print("\n[SCENARIO 3] Attacker with fake CSRF token:")
+fake_body = f"amount=9999
