@@ -1,98 +1,108 @@
 """
 Today I Learned Example: Log Tampering Detection via Merkle Trees
-Date: 2026-11-06
+Date: 2026-12-30
 """
 
 # Log Tampering Detection via Merkle Trees
 #
 # WHAT: A Merkle tree is a binary hash tree where each leaf node contains the hash
-# of a log entry, and each parent node contains the hash of its children's hashes.
-# The root hash (Merkle root) acts as a cryptographic fingerprint of ALL log entries.
+# of a data block, and each parent node contains the hash of its children's hashes.
+# The root hash (Merkle root) acts as a cryptographic fingerprint of all data.
 #
-# WHY/WHEN TO USE:
-#   - Detect if any log entry has been silently modified, deleted, or inserted
-#   - Audit trails for financial systems, security logs, compliance records
-#   - Efficient tamper detection: only O(log n) hashes needed to verify one entry
+# WHY USE IT: In logging systems, any tampering with a single log entry changes its
+# hash, which propagates up the tree, changing the root hash. This makes it
+# computationally infeasible to modify logs without detection.
+#
+# WHEN TO USE:
+#   - Audit logs that must be tamper-evident (financial, security, compliance)
+#   - Distributed systems where logs are replicated across nodes
+#   - Any scenario requiring cryptographic proof of log integrity
 #
 # BEST PRACTICES:
-#   - Store the Merkle root separately from the logs (different server/medium)
-#   - Periodically snapshot and sign the root with a private key (not shown here)
-#   - Use SHA-256 or stronger; never MD5/SHA-1 for security-critical logs
-#   - Re-hash with a nonce or timestamp to prevent length-extension attacks
+#   - Store the Merkle root separately from the logs (different server/HSM)
+#   - Use SHA-256 or stronger hashing algorithms
+#   - Periodically snapshot and store roots to limit tampering windows
+#   - Include timestamps in log entries to prevent reordering attacks
 
 import hashlib
-import copy
+from typing import List, Optional
 
-def hash_entry(data: str) -> str:
-    """Hash a single log entry string using SHA-256."""
-    return hashlib.sha256(data.encode()).hexdigest()
 
-def hash_pair(left: str, right: str) -> str:
-    """Combine two hashes into a parent hash (concatenate then hash)."""
-    return hashlib.sha256((left + right).encode()).hexdigest()
+def hash_data(data: str) -> str:
+    """Compute SHA-256 hash of a string, returning hex digest."""
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
-def build_merkle_tree(entries: list) -> list:
+
+def build_merkle_tree(leaves: List[str]) -> List[List[str]]:
     """
-    Build a Merkle tree from a list of log entry strings.
-    Returns a list of levels: level[0] = leaf hashes, level[-1] = [root].
-    If the number of nodes at a level is odd, duplicate the last node
-    (standard Merkle tree convention).
+    Build a Merkle tree from a list of leaf hashes.
+    Returns all levels of the tree, from leaves (level 0) to root (last level).
+    If the number of nodes at a level is odd, the last node is duplicated
+    (standard Merkle tree convention to maintain a complete binary tree).
     """
-    if not entries:
+    if not leaves:
         return []
 
-    # Level 0: hash each log entry
-    current_level = [hash_entry(e) for e in entries]
-    tree = [current_level]
+    tree = [leaves[:]]  # Level 0: leaf hashes
+    current_level = leaves[:]
 
     while len(current_level) > 1:
         next_level = []
-        # Duplicate last element if odd number of nodes
+        # Duplicate last node if odd number of nodes at this level
         if len(current_level) % 2 == 1:
             current_level.append(current_level[-1])
+
         for i in range(0, len(current_level), 2):
-            next_level.append(hash_pair(current_level[i], current_level[i + 1]))
+            # Parent hash = hash(left_child + right_child)
+            combined = current_level[i] + current_level[i + 1]
+            next_level.append(hash_data(combined))
+
         tree.append(next_level)
         current_level = next_level
 
     return tree
 
-def get_merkle_root(tree: list) -> str:
-    """Return the Merkle root (top-level single hash)."""
-    return tree[-1][0] if tree else ""
 
-def verify_integrity(original_root: str, current_logs: list) -> bool:
-    """Rebuild the tree from current logs and compare root to the stored root."""
-    new_tree = build_merkle_tree(current_logs)
-    new_root = get_merkle_root(new_tree)
-    return new_root == original_root
+def get_merkle_root(log_entries: List[str]) -> Optional[str]:
+    """Compute the Merkle root for a list of log entry strings."""
+    if not log_entries:
+        return None
+    leaf_hashes = [hash_data(entry) for entry in log_entries]
+    tree = build_merkle_tree(leaf_hashes)
+    return tree[-1][0]  # Root is the single node at the top level
 
-# ── DEMO ────────────────────────────────────────────────────────────────────────
+
+def verify_log_integrity(original_root: str, current_entries: List[str]) -> bool:
+    """
+    Verify log integrity by recomputing the Merkle root and comparing to stored root.
+    Returns True if logs are intact, False if tampering is detected.
+    """
+    current_root = get_merkle_root(current_entries)
+    return current_root == original_root
+
+
+# ── Demo ──────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    # Simulate an application log
+    # Simulate a sequence of immutable log entries
     logs = [
-        "2024-01-10 08:00:01 INFO  User 'alice' logged in",
-        "2024-01-10 08:05:33 INFO  User 'alice' accessed /reports",
-        "2024-01-10 08:07:12 WARN  Failed login attempt for 'bob'",
-        "2024-01-10 08:10:55 INFO  User 'carol' logged in",
-        "2024-01-10 08:15:00 ERROR Database connection timeout",
+        "2024-01-10T08:00:01 INFO  User alice logged in",
+        "2024-01-10T08:05:22 INFO  User alice accessed /reports",
+        "2024-01-10T08:10:45 WARN  Failed login attempt for user bob",
+        "2024-01-10T08:15:03 INFO  User alice logged out",
     ]
 
-    # Build the original Merkle tree and store the root securely
-    tree = build_merkle_tree(logs)
-    original_root = get_merkle_root(tree)
-    print(f"[ORIGINAL] Merkle root: {original_root}\n")
+    # Compute and store the trusted Merkle root (store this separately!)
+    trusted_root = get_merkle_root(logs)
+    print(f"[SETUP]  Trusted Merkle root: {trusted_root}\n")
 
-    # ── Scenario 1: No tampering ──────────────────────────────────────────────
-    intact_logs = copy.deepcopy(logs)
-    result = verify_integrity(original_root, intact_logs)
-    print(f"Scenario 1 – Logs unchanged:          Integrity OK? {result}")
+    # Scenario 1: Verify unmodified logs — should pass
+    print("[TEST 1] Verifying unmodified logs...")
+    result = verify_log_integrity(trusted_root, logs)
+    print(f"         Integrity check passed: {result}\n")  # Expected: True
 
-    # ── Scenario 2: An attacker modifies one log entry ────────────────────────
-    tampered_logs = copy.deepcopy(logs)
-    tampered_logs[2] = "2024-01-10 08:07:12 INFO  User 'bob' logged in"  # erased WARN
-    result = verify_integrity(original_root, tampered_logs)
-    print(f"Scenario 2 – One entry modified:      Integrity OK? {result}")
-
-    # ──
+    # Scenario 2: Attacker modifies a single log entry
+    tampered_logs = logs[:]
+    tampered_logs[2] = "2024-01-10T08:10:45 INFO  User bob logged in successfully"
+    tampered_root = get_merkle_root(tampered_logs)
+    print("[TEST 2] Verifying tampered logs (
